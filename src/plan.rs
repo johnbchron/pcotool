@@ -137,10 +137,7 @@ fn plan_update(
   Some(TaskUpdate {
     event_id:    desired.event_id.clone(),
     task_gid:    existing.asana_task.gid.clone(),
-    html_notes:  asana::substitute_embedded_canon_task_in_description(
-      &existing.asana_task.html_notes,
-      desired,
-    ),
+    html_notes:  asana::replace_state(&existing.asana_task.html_notes, desired),
     name:        name_changed.then(|| desired.name.clone()),
     due_on:      due_date_changed.then(|| rules::due_on(desired.due_date)),
     add_tags:    sorted(desired_tags.difference(&current_tags).cloned()),
@@ -263,10 +260,7 @@ mod tests {
     assert_eq!(update.remove_tags, vec![]);
     assert_eq!(
       update.html_notes,
-      asana::substitute_embedded_canon_task_in_description(
-        &existing.asana_task.html_notes,
-        &desired
-      )
+      asana::replace_state(&existing.asana_task.html_notes, &desired)
     );
   }
 

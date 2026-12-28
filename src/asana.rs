@@ -1,3 +1,4 @@
+mod state;
 mod tags;
 
 use std::fmt::Debug;
@@ -11,7 +12,10 @@ use reqwest::Response;
 use serde::{Deserialize, Serialize};
 use tracing::instrument;
 
-pub use self::tags::{MetaTags, TagSet};
+pub use self::{
+  state::{StateError, render_notes, replace_state},
+  tags::{MetaTags, TagSet},
+};
 use crate::{model::CanonTask, secrets::Secrets};
 
 const TASK_OPT_FIELDS: &str = "name,html_notes,tags,tags.name";
@@ -513,67 +517,23 @@ pub struct AsanaTag {
 }
 
 impl AsanaTask {
-  /// Convert the task into a linked task.
+  /// Convert the task into a linked task, if its notes hold a sync state.
   pub fn into_linked_task(self) -> Option<AsanaLinkedTask> {
-    use scraper::{Html, Selector};
-
-    let fragment = Html::parse_fragment(&self.html_notes);
-    let selector = Selector::parse("code").unwrap();
-
-    let code_element = fragment
-      .select(&selector)
-      .next()?
-      .text()
-      .collect::<String>();
-
-    // extract the event id with the following format:
-    // `>>>> [event_id] <<<<`
-    let start = code_element.find(">>>>").or_else(|| {
-      tracing::warn!(
-        "failed to extract event ID from task HTML notes: couldn't find start \
-         marker for task {}",
-        self.gid,
-      );
-      None
-    })?;
-    let start = start + 4;
-    let end = code_element.find("<<<<").or_else(|| {
-      tracing::warn!(
-        "failed to extract event ID from task HTML notes: couldn't find end \
-         marker"
-      );
-      None
-    })?;
-    let event = serde_json::from_str(code_element[start..end].trim())
-      .map_err(|e| {
+    match state::parse_notes(&self.html_notes) {
+      Ok(canon_task) => Some(AsanaLinkedTask {
+        asana_task: self,
+        canon_task,
+      }),
+      Err(StateError::NoCodeElement) => None,
+      Err(e) => {
         tracing::warn!(
-          "failed to extract event ID from task HTML notes: failed to parse \
-           event: {e}",
+          "failed to read sync state from notes of task {}: {e}",
+          self.gid
         );
-      })
-      .ok()?;
-
-    Some(AsanaLinkedTask {
-      asana_task: self,
-      canon_task: event,
-    })
+        None
+      }
+    }
   }
-}
-
-/// Renders the notes for a new task: a link to the PCO event, then the
-/// task's state as JSON between `>>>>` and `<<<<` markers.
-pub fn render_notes(state: &CanonTask) -> String {
-  let pco_view_task_url = format!(
-    "https://calendar.planningcenteronline.com/events/{}",
-    state.event_id
-  );
-
-  format!(
-    "<body><a href=\"{pco_view_task_url}\">PCO Event \
-     Link</a>\n\n----------\n<code>&gt;&gt;&gt;&gt; {} \
-     &lt;&lt;&lt;&lt;</code></body>",
-    serde_json::to_string(state).unwrap(),
-  )
 }
 
 /// A task from the Asana API that has been linked to a PCO event.
@@ -581,26 +541,4 @@ pub fn render_notes(state: &CanonTask) -> String {
 pub struct AsanaLinkedTask {
   pub asana_task: AsanaTask,
   pub canon_task: CanonTask,
-}
-
-/// Replaces the state embedded in a task's notes.
-pub fn substitute_embedded_canon_task_in_description(
-  description: &str,
-  canon_task: &CanonTask,
-) -> String {
-  tracing::info!(
-    "substituting embedded canon task in description: {description:?}"
-  );
-  let start = description.find("&gt;&gt;&gt;&gt;").unwrap_or(0) + 4 * 4;
-  let end = description
-    .find("&lt;&lt;&lt;&lt;")
-    .unwrap_or(description.len());
-  let mut new_description = description[..start].to_string();
-  new_description
-    .push_str(&format!(" {} ", serde_json::to_string(canon_task).unwrap()));
-  new_description.push_str(&description[end..]);
-  tracing::info!(
-    "substituted embedded canon task in description: {new_description:?}"
-  );
-  new_description
 }
