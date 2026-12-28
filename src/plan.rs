@@ -137,7 +137,7 @@ fn plan_update(
       desired,
     ),
     name:        name_changed.then(|| desired.name.clone()),
-    due_on:      due_date_changed.then(|| desired.due_date.date_naive()),
+    due_on:      due_date_changed.then(|| rules::due_on(desired.due_date)),
     add_tags:    sorted(desired_tags.difference(&current_tags).cloned()),
     remove_tags: sorted(current_tags.difference(&desired_tags).cloned()),
   })
@@ -336,15 +336,15 @@ mod tests {
   }
 
   #[test]
-  fn bug_updated_due_on_uses_utc_date() {
+  fn updated_due_on_uses_local_date() {
     let stored = canon("Service", DUE, &[ma()]);
-    // 7:30pm CDT on July 5th
-    let desired = canon("Service", "2026-07-06T00:30:00Z", &[ma()]);
+    // 7:30pm CDT on July 12th, which is July 13th in UTC
+    let desired = canon("Service", "2026-07-13T00:30:00Z", &[ma()]);
     let existing = existing(&stored, &[ma()]);
 
     let update = update(plan(&desired, Some(&existing), &meta()));
 
-    assert_eq!(update.due_on, NaiveDate::from_ymd_opt(2026, 7, 6));
+    assert_eq!(update.due_on, NaiveDate::from_ymd_opt(2026, 7, 12));
   }
 
   #[test]
