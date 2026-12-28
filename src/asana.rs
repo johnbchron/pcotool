@@ -1,17 +1,17 @@
-use std::{
-  collections::{HashMap, HashSet},
-  fmt::Debug,
-};
+mod tags;
+
+use std::{collections::HashSet, fmt::Debug};
 
 use color_eyre::{
   Section, SectionExt,
-  eyre::{Report, Result, WrapErr, bail, eyre},
+  eyre::{Report, Result, WrapErr, eyre},
 };
 use phf::phf_map;
 use reqwest::Response;
 use serde::{Deserialize, Serialize};
 use tracing::instrument;
 
+pub use self::tags::{MetaTags, TagSet};
 use crate::{CanonTask, secrets::Secrets};
 
 const TASK_OPT_FIELDS: &str = "name,html_notes,tags,tags.name";
@@ -138,7 +138,6 @@ pub struct AsanaClient {
   client:    reqwest::Client,
   secrets:   Secrets,
   semaphore: tokio::sync::Semaphore,
-  tag_cache: tokio::sync::Mutex<Option<HashMap<String, AsanaTag>>>,
 }
 
 impl AsanaClient {
@@ -148,7 +147,6 @@ impl AsanaClient {
       client: reqwest::Client::new(),
       secrets,
       semaphore: tokio::sync::Semaphore::new(10),
-      tag_cache: tokio::sync::Mutex::new(None),
     }
   }
 
@@ -219,10 +217,11 @@ impl AsanaClient {
   }
 
   /// Create an Asana task from a [`CanonTask`].
-  #[instrument(skip(self, event), fields(event_id = event.event_id, task_gid))]
+  #[instrument(skip(self, event, meta), fields(event_id = event.event_id, task_gid))]
   pub async fn create_task(
     &self,
     event: CanonTask,
+    meta: &MetaTags,
   ) -> Result<Option<AsanaTask>> {
     let url = "https://app.asana.com/api/1.0/tasks";
 
@@ -243,12 +242,7 @@ impl AsanaClient {
       .into_iter()
       .map(|t| t.gid)
       .collect::<Vec<_>>();
-    let created_tag = self.find_tag_by_name("New").await?;
-    if let Some(created_tag) = created_tag {
-      tags.push(created_tag.gid);
-    } else {
-      tracing::warn!("failed to find \"New\" tag");
-    }
+    tags.push(meta.new.gid.clone());
 
     // YYYY-MM-DD
     let cst_due_date =
@@ -288,33 +282,21 @@ impl AsanaClient {
     Ok(Some(task))
   }
 
-  #[instrument(skip(self, asana_task, canon_task), fields(task_gid))]
+  #[instrument(skip(self, asana_task, canon_task, meta), fields(task_gid))]
   pub async fn update_task(
     &self,
     asana_task: AsanaLinkedTask,
     canon_task: CanonTask,
+    meta: &MetaTags,
   ) -> Result<bool> {
     if asana_task.canon_task == canon_task {
       return Ok(false);
     }
 
-    let Some(new_tag) = self.find_tag_by_name("New").await? else {
-      bail!("failed to find \"New\" tag");
-    };
-    let Some(updated_name_tag) = self.find_tag_by_name("Updated Name").await?
-    else {
-      bail!("failed to find \"Updated Name\" tag");
-    };
-    let Some(updated_resources_tag) =
-      self.find_tag_by_name("Updated Resources").await?
-    else {
-      bail!("failed to find \"Updated Resources\" tag");
-    };
-    let Some(updated_due_date_tag) =
-      self.find_tag_by_name("Updated Due Date").await?
-    else {
-      bail!("failed to find \"Updated Due Date\" tag");
-    };
+    let new_tag = meta.new.clone();
+    let updated_name_tag = meta.updated_name.clone();
+    let updated_resources_tag = meta.updated_resources.clone();
+    let updated_due_date_tag = meta.updated_due_date.clone();
 
     let meta_tags = HashSet::from([
       new_tag.clone(),
@@ -630,8 +612,9 @@ impl AsanaClient {
     self.send_request(req).await
   }
 
+  /// Fetch every tag in the workspace.
   #[instrument(skip(self))]
-  async fn get_all_tags(&self) -> Result<Vec<AsanaTag>> {
+  pub async fn get_all_tags(&self) -> Result<TagSet> {
     let mut resp = self.get_tags(None).await?;
     let mut results: Vec<AsanaTag> = vec![];
 
@@ -651,35 +634,7 @@ impl AsanaClient {
       resp = self.get_tags(Some(&next_page.offset)).await?;
     }
 
-    let mut tag_cache = self.tag_cache.lock().await;
-    let cache = tag_cache.get_or_insert_with(HashMap::new);
-    for tag in &results {
-      cache.insert(tag.gid.clone(), tag.clone());
-    }
-
-    Ok(results)
-  }
-
-  /// Find a tag by name.
-  #[instrument(skip(self))]
-  pub async fn find_tag_by_name(&self, name: &str) -> Result<Option<AsanaTag>> {
-    // look in the cache or fetch all tags and look in the cache
-    let tag_cache = self.tag_cache.lock().await;
-
-    let tag_cache = match *tag_cache {
-      Some(ref cache) => cache.clone(),
-      None => {
-        drop(tag_cache);
-        let _ = self.get_all_tags().await?;
-        self.tag_cache.lock().await.clone().unwrap()
-      }
-    };
-
-    let mut tags = tag_cache.values().collect::<Vec<&AsanaTag>>();
-    tags.sort_by(|a, b| a.gid.cmp(&b.gid));
-    let tag = tags.into_iter().find(|tag| tag.name == name).cloned();
-
-    Ok(tag)
+    Ok(TagSet::new(results))
   }
 }
 

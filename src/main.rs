@@ -4,16 +4,17 @@ mod pco;
 mod secrets;
 mod setup_tracing;
 
-use std::{collections::HashSet, ops::Deref, sync::Arc};
+use std::{collections::HashSet, sync::Arc};
 
 use clap::Parser;
 use color_eyre::eyre::{Result, WrapErr};
-use futures::TryStreamExt;
 use serde::{Deserialize, Serialize};
-use tokio_stream::StreamExt;
 
 use self::{
-  args::Args, asana::AsanaClient, pco::EventSnapshot, secrets::Secrets,
+  args::Args,
+  asana::{AsanaClient, MetaTags, TagSet},
+  pco::EventSnapshot,
+  secrets::Secrets,
 };
 
 pub type DateTimeUtc = chrono::DateTime<chrono::Utc>;
@@ -31,10 +32,7 @@ pub struct CanonTask {
 }
 
 /// Builds the [`CanonTask`] for a PCO event.
-async fn pco_items_to_canon_task(
-  event: EventSnapshot,
-  asana_client: impl Deref<Target = AsanaClient>,
-) -> Result<CanonTask> {
+fn pco_items_to_canon_task(event: EventSnapshot, tags: &TagSet) -> CanonTask {
   let name = event.name.unwrap_or_else(|| {
     tracing::warn!("failed to find event name for event: {}", event.id);
     format!("Nameless Asana Event: {}", event.id)
@@ -58,22 +56,22 @@ async fn pco_items_to_canon_task(
     .map(|v| v.to_string())
     .collect::<Vec<String>>();
 
-  let mut resource_tags = Vec::new();
+  let mut resource_tags = HashSet::new();
   for resource in resource_names {
-    let tag = asana_client.find_tag_by_name(&resource).await?;
-    match tag {
-      Some(tag) => resource_tags.push(tag),
+    match tags.by_name(&resource) {
+      Some(tag) => {
+        resource_tags.insert(tag.clone());
+      }
       None => tracing::warn!("failed to find tag for resource: {resource}"),
     }
   }
-  let resource_tags = resource_tags.into_iter().collect();
 
-  Ok(CanonTask {
+  CanonTask {
     event_id: event.id,
     name,
     due_date,
     resource_tags,
-  })
+  }
 }
 
 #[tokio::main]
@@ -90,15 +88,18 @@ async fn main() -> Result<()> {
   let secrets = Secrets::new()?;
   let asana_client = Arc::new(AsanaClient::new(secrets.clone()));
   let pco_client = Arc::new(pco::client::PcoClient::new(secrets));
-  let events = futures::stream::iter(
-    pco::find_relevant_events(pco_client).await?.into_iter(),
-  )
-  .then(|item| {
-    let asana_client = asana_client.clone();
-    pco_items_to_canon_task(item, asana_client)
-  })
-  .try_collect::<Vec<_>>()
-  .await?;
+
+  let tags = asana_client
+    .get_all_tags()
+    .await
+    .wrap_err("failed to fetch tags")?;
+  let meta_tags = Arc::new(MetaTags::resolve(&tags)?);
+
+  let events = pco::find_relevant_events(pco_client)
+    .await?
+    .into_iter()
+    .map(|event| pco_items_to_canon_task(event, &tags))
+    .collect::<Vec<_>>();
 
   tracing::info!("fetching tasks...");
   let tasks = asana_client.get_all_tasks().await?;
@@ -178,9 +179,10 @@ async fn main() -> Result<()> {
   for canon_task in tasks_to_create {
     join_handles.push(tokio::spawn({
       let asana_client = asana_client.clone();
+      let meta_tags = meta_tags.clone();
       async move {
         if let Err(e) = asana_client
-          .create_task(canon_task)
+          .create_task(canon_task, &meta_tags)
           .await
           .wrap_err("failed to create task")
         {
@@ -199,9 +201,10 @@ async fn main() -> Result<()> {
   for (canon_task, task) in tasks_to_update {
     join_handles.push(tokio::spawn({
       let asana_client = asana_client.clone();
+      let meta_tags = meta_tags.clone();
       async move {
         if let Err(e) = asana_client
-          .update_task(task, canon_task)
+          .update_task(task, canon_task, &meta_tags)
           .await
           .wrap_err("failed to update task")
         {
