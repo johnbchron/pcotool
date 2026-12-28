@@ -41,6 +41,8 @@ pub struct NewTask {
 pub struct TaskUpdate {
   pub event_id:    String,
   pub task_gid:    String,
+  /// The task's new state.
+  pub state:       CanonTask,
   /// The task's notes with the new state embedded. Always written.
   pub html_notes:  String,
   /// The new name, if it changed.
@@ -147,6 +149,7 @@ fn plan_update(
   Some(TaskUpdate {
     event_id:    desired.event_id.clone(),
     task_gid:    existing.asana_task.gid.clone(),
+    state:       desired.clone(),
     html_notes:  asana::replace_state(
       &existing.asana_task.html_notes,
       &StoredState::complete(desired.clone()),

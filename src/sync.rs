@@ -1,14 +1,165 @@
-//! Carries out [`TaskPlan`]s against Asana.
+//! Keeps Asana tasks in line with PCO events.
+//!
+//! The unit of work is [`Syncer::reconcile`], which brings one event's task
+//! up to date. A [`Syncer::sweep`] reconciles every event in the lookahead
+//! window.
 
-use color_eyre::eyre::{Result, WrapErr};
-
-use crate::{
-  asana::{self, AsanaClient, AsanaTag, StoredState},
-  plan::{NewTask, TaskPlan, TaskUpdate},
+use std::{
+  collections::{HashMap, hash_map::Entry},
+  sync::Arc,
 };
 
-/// Makes the changes in a plan.
-pub async fn execute(asana: &AsanaClient, plan: TaskPlan) -> Result<()> {
+use color_eyre::eyre::{Result, WrapErr};
+use futures::StreamExt;
+use tokio::sync::RwLock;
+
+use crate::{
+  DateTimeUtc,
+  asana::{
+    self, AsanaClient, AsanaLinkedTask, AsanaTag, MetaTags, StoredState, TagSet,
+  },
+  pco::{self, EventSnapshot, client::PcoClient},
+  plan::{self, NewTask, TaskPlan, TaskUpdate},
+  rules,
+};
+
+/// How many events to reconcile at once. Requests are also limited by each
+/// client.
+const CONCURRENCY: usize = 10;
+
+/// What reconciling an event did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+  Unchanged,
+  Created,
+  Updated,
+}
+
+/// Counts of what a sweep did.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SweepSummary {
+  pub unchanged: usize,
+  pub created:   usize,
+  pub updated:   usize,
+  pub failed:    usize,
+}
+
+/// Syncs PCO events into Asana tasks.
+pub struct Syncer {
+  asana:   Arc<AsanaClient>,
+  tags:    TagSet,
+  meta:    MetaTags,
+  /// Linked tasks by event ID, kept up to date as tasks change.
+  tasks:   RwLock<HashMap<String, AsanaLinkedTask>>,
+  /// Log plans instead of carrying them out.
+  dry_run: bool,
+}
+
+impl Syncer {
+  /// Loads the tags and the existing tasks from Asana.
+  pub async fn new(asana: Arc<AsanaClient>, dry_run: bool) -> Result<Self> {
+    let tags = asana
+      .get_all_tags()
+      .await
+      .wrap_err("failed to fetch tags")?;
+    let meta = MetaTags::resolve(&tags)?;
+
+    tracing::info!("fetching tasks...");
+    let tasks = asana
+      .get_all_tasks()
+      .await
+      .wrap_err("failed to fetch tasks")?;
+    let total = tasks.len();
+    let mut by_event: HashMap<String, AsanaLinkedTask> = HashMap::new();
+    for task in tasks.into_iter().filter_map(|t| t.into_linked_task()) {
+      match by_event.entry(task.canon_task.event_id.clone()) {
+        // the first task for an event wins, matching Asana's ordering
+        Entry::Occupied(first) => tracing::warn!(
+          event_id = first.key(),
+          kept = first.get().asana_task.gid,
+          ignored = task.asana_task.gid,
+          "found more than one task for an event",
+        ),
+        Entry::Vacant(slot) => {
+          slot.insert(task);
+        }
+      }
+    }
+    tracing::info!(total, linked = by_event.len(), "fetched tasks");
+
+    Ok(Self {
+      asana,
+      tags,
+      meta,
+      tasks: RwLock::new(by_event),
+      dry_run,
+    })
+  }
+
+  /// Brings one event's task in line with the event.
+  #[tracing::instrument(skip_all, fields(event_id = event.id))]
+  pub async fn reconcile(
+    &self,
+    event: EventSnapshot,
+    now: DateTimeUtc,
+  ) -> Result<Outcome> {
+    let desired = rules::canon_task(event, &self.tags, now);
+    let existing = self.tasks.read().await.get(&desired.event_id).cloned();
+
+    let Some(plan) = plan::plan(&desired, existing.as_ref(), &self.meta) else {
+      return Ok(Outcome::Unchanged);
+    };
+    let outcome = match plan {
+      TaskPlan::Create(_) => Outcome::Created,
+      TaskPlan::Update(_) => Outcome::Updated,
+    };
+
+    if self.dry_run {
+      log_dry_run(&plan);
+      return Ok(outcome);
+    }
+
+    let task = execute(&self.asana, plan).await?;
+    self.tasks.write().await.insert(desired.event_id, task);
+
+    Ok(outcome)
+  }
+
+  /// Reconciles every event in the lookahead window. Failures are logged
+  /// and counted, and don't stop the sweep.
+  pub async fn sweep(&self, pco: Arc<PcoClient>) -> Result<SweepSummary> {
+    let now = chrono::Utc::now();
+    let events =
+      pco::find_relevant_events(pco, now, now + rules::LOOKAHEAD).await?;
+    tracing::info!(events = events.len(), "fetched events");
+
+    let outcomes: Vec<Result<Outcome>> = futures::stream::iter(events)
+      .map(|event| self.reconcile(event, now))
+      .buffer_unordered(CONCURRENCY)
+      .collect()
+      .await;
+
+    let mut summary = SweepSummary::default();
+    for outcome in outcomes {
+      match outcome {
+        Ok(Outcome::Unchanged) => summary.unchanged += 1,
+        Ok(Outcome::Created) => summary.created += 1,
+        Ok(Outcome::Updated) => summary.updated += 1,
+        Err(e) => {
+          tracing::error!("{e:?}");
+          summary.failed += 1;
+        }
+      }
+    }
+    Ok(summary)
+  }
+}
+
+/// Makes the changes in a plan, and returns the task as it now is.
+async fn execute(
+  asana: &AsanaClient,
+  plan: TaskPlan,
+) -> Result<AsanaLinkedTask> {
   match plan {
     TaskPlan::Create(new) => {
       create(asana, new).await.wrap_err("failed to create task")
@@ -20,7 +171,7 @@ pub async fn execute(asana: &AsanaClient, plan: TaskPlan) -> Result<()> {
 }
 
 /// Logs what a plan would do, without doing it.
-pub fn log_dry_run(plan: &TaskPlan) {
+fn log_dry_run(plan: &TaskPlan) {
   match plan {
     TaskPlan::Create(new) => tracing::info!(
       event_id = new.event_id,
@@ -44,7 +195,7 @@ pub fn log_dry_run(plan: &TaskPlan) {
 }
 
 #[tracing::instrument(skip_all, fields(event_id = new.event_id))]
-async fn create(asana: &AsanaClient, new: NewTask) -> Result<()> {
+async fn create(asana: &AsanaClient, new: NewTask) -> Result<AsanaLinkedTask> {
   let tag_gids: Vec<&str> = new.tags.iter().map(|t| t.gid.as_str()).collect();
   let task = asana
     .create_task(&new.name, &new.html_notes, new.due_on, &tag_gids)
@@ -54,18 +205,27 @@ async fn create(asana: &AsanaClient, new: NewTask) -> Result<()> {
 
   // only now is the task complete; until this succeeds, later runs will
   // finish its subtasks
-  let html_notes =
-    asana::replace_state(&task.html_notes, &StoredState::complete(new.state));
-  asana
+  let html_notes = asana::replace_state(
+    &task.html_notes,
+    &StoredState::complete(new.state.clone()),
+  );
+  let task = asana
     .update_task(&task.gid, &html_notes, None, None)
     .await
     .wrap_err("failed to mark subtasks as complete")?;
 
-  Ok(())
+  Ok(AsanaLinkedTask {
+    asana_task:       task,
+    canon_task:       new.state,
+    subtasks_pending: false,
+  })
 }
 
 #[tracing::instrument(skip_all, fields(event_id = update.event_id))]
-async fn apply_update(asana: &AsanaClient, update: TaskUpdate) -> Result<()> {
+async fn apply_update(
+  asana: &AsanaClient,
+  update: TaskUpdate,
+) -> Result<AsanaLinkedTask> {
   // subtasks first, so that the notes only stop marking them pending once
   // they all exist
   if !update.subtasks.is_empty() {
@@ -84,7 +244,7 @@ async fn apply_update(asana: &AsanaClient, update: TaskUpdate) -> Result<()> {
     .await?;
   }
 
-  let task = asana
+  let mut task = asana
     .update_task(
       &update.task_gid,
       &update.html_notes,
@@ -106,7 +266,15 @@ async fn apply_update(asana: &AsanaClient, update: TaskUpdate) -> Result<()> {
       .wrap_err("failed to add tag to task")?;
   }
 
-  Ok(())
+  // the update's response predates the tag changes
+  task.tags.retain(|t| !update.remove_tags.contains(t));
+  task.tags.extend(update.add_tags);
+
+  Ok(AsanaLinkedTask {
+    asana_task:       task,
+    canon_task:       update.state,
+    subtasks_pending: false,
+  })
 }
 
 /// Creates the subtasks in `names` that aren't in `existing`.
