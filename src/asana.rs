@@ -1,7 +1,8 @@
 mod tags;
 
-use std::{collections::HashSet, fmt::Debug};
+use std::fmt::Debug;
 
+use chrono::NaiveDate;
 use color_eyre::{
   Section, SectionExt,
   eyre::{Report, Result, WrapErr, eyre},
@@ -11,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use tracing::instrument;
 
 pub use self::tags::{MetaTags, TagSet};
-use crate::{model::CanonTask, rules, secrets::Secrets};
+use crate::{model::CanonTask, secrets::Secrets};
 
 const TASK_OPT_FIELDS: &str = "name,html_notes,tags,tags.name";
 
@@ -162,46 +163,26 @@ impl AsanaClient {
     Ok(results)
   }
 
-  /// Create an Asana task from a [`CanonTask`].
-  #[instrument(skip(self, event, meta), fields(event_id = event.event_id, task_gid))]
+  /// Create a task in the project. Subtasks are added separately.
+  #[instrument(skip(self, html_notes, tag_gids), fields(task_gid))]
   pub async fn create_task(
     &self,
-    event: CanonTask,
-    meta: &MetaTags,
-  ) -> Result<Option<AsanaTask>> {
+    name: &str,
+    html_notes: &str,
+    due_on: NaiveDate,
+    tag_gids: &[&str],
+  ) -> Result<AsanaTask> {
     let url = "https://app.asana.com/api/1.0/tasks";
-
-    let pco_view_task_url = format!(
-      "https://calendar.planningcenteronline.com/events/{}",
-      event.event_id
-    );
-
-    let html_notes = format!(
-      "<body><a href=\"{pco_view_task_url}\">PCO Event \
-       Link</a>\n\n----------\n<code>&gt;&gt;&gt;&gt; {} \
-       &lt;&lt;&lt;&lt;</code></body>",
-      serde_json::to_string(&event).unwrap(),
-    );
-
-    let mut tags = event
-      .resource_tags
-      .into_iter()
-      .map(|t| t.gid)
-      .collect::<Vec<_>>();
-    tags.push(meta.new.gid.clone());
-
-    // YYYY-MM-DD
-    let due_on = rules::due_on(event.due_date).to_string();
 
     let request_payload = serde_json::json!({
       "data": {
         "html_notes": html_notes,
-        "name": event.name,
+        "name": name,
         "projects": [
           self.secrets.asana_project_gid.to_string()
         ],
-        "tags": tags,
-        "due_on": due_on,
+        "tags": tag_gids,
+        "due_on": due_on.to_string(),
       },
     });
 
@@ -216,62 +197,30 @@ impl AsanaClient {
     tracing::Span::current().record("task_gid", &task.gid);
     tracing::info!("created task");
 
-    for subtask_name in rules::SUBTASKS.iter().rev() {
-      self
-        .create_subtask(&task.gid, subtask_name)
-        .await
-        .wrap_err("failed to create subtask")?;
-    }
-
-    Ok(Some(task))
+    Ok(task)
   }
 
-  #[instrument(skip(self, asana_task, canon_task, meta), fields(task_gid))]
+  /// Update a task's notes, and optionally its name and due date.
+  #[instrument(skip(self, html_notes))]
   pub async fn update_task(
     &self,
-    asana_task: AsanaLinkedTask,
-    canon_task: CanonTask,
-    meta: &MetaTags,
-  ) -> Result<bool> {
-    if asana_task.canon_task == canon_task {
-      return Ok(false);
-    }
-
-    let new_tag = meta.new.clone();
-    let updated_name_tag = meta.updated_name.clone();
-    let updated_resources_tag = meta.updated_resources.clone();
-    let updated_due_date_tag = meta.updated_due_date.clone();
-
-    let meta_tags = HashSet::from([
-      new_tag.clone(),
-      updated_name_tag.clone(),
-      updated_resources_tag.clone(),
-    ]);
-    let mut desired_tags = canon_task.resource_tags.clone();
-
-    let url = format!(
-      "https://app.asana.com/api/1.0/tasks/{task_gid}",
-      task_gid = asana_task.asana_task.gid
-    );
-
-    let html_notes = substitute_embedded_canon_task_in_description(
-      &asana_task.asana_task.html_notes,
-      &canon_task,
-    );
+    task_gid: &str,
+    html_notes: &str,
+    name: Option<&str>,
+    due_on: Option<NaiveDate>,
+  ) -> Result<AsanaTask> {
+    let url = format!("https://app.asana.com/api/1.0/tasks/{task_gid}");
 
     let mut request_payload = serde_json::json!({
       "data": {
         "html_notes": html_notes,
       },
     });
-
-    if asana_task.canon_task.name != canon_task.name {
-      request_payload["data"]["name"] = serde_json::json!(canon_task.name);
+    if let Some(name) = name {
+      request_payload["data"]["name"] = serde_json::json!(name);
     }
-
-    if asana_task.canon_task.due_date != canon_task.due_date {
-      request_payload["data"]["due_on"] =
-        serde_json::json!(canon_task.due_date.format("%Y-%m-%d").to_string());
+    if let Some(due_on) = due_on {
+      request_payload["data"]["due_on"] = serde_json::json!(due_on.to_string());
     }
 
     let req = self
@@ -282,60 +231,12 @@ impl AsanaClient {
       .json(&request_payload);
 
     let task: AsanaTask = self.send_request(req).await?.into_result()?;
-    tracing::Span::current().record("task_gid", &task.gid);
     tracing::info!("updated task");
 
-    let current_tags: HashSet<_> =
-      asana_task.asana_task.tags.clone().into_iter().collect();
-    // we need the "new" tag if we had it before, and we don't need any other
-    // updated tags if the task is still new
-    if current_tags.contains(&new_tag) {
-      desired_tags.insert(new_tag.clone());
-    } else {
-      // add "updated resources" if the sets, without meta tags, are different
-      if current_tags.difference(&meta_tags).collect::<HashSet<_>>()
-        != desired_tags.difference(&meta_tags).collect::<HashSet<_>>()
-        || current_tags.contains(&updated_resources_tag)
-      {
-        desired_tags.insert(updated_resources_tag.clone());
-      }
-      // add "updated name" if the names are different
-      if asana_task.canon_task.name != canon_task.name
-        || current_tags.contains(&updated_name_tag)
-      {
-        desired_tags.insert(updated_name_tag.clone());
-      }
-      // add "updated due date" if the due dates are different
-      if asana_task.canon_task.due_date != canon_task.due_date
-        || current_tags.contains(&updated_due_date_tag)
-      {
-        desired_tags.insert(updated_due_date_tag.clone());
-      }
-    }
-
-    // calculate set of tags to remove and set of tags to add
-    let mut tags_to_remove = asana_task.asana_task.tags.clone();
-    tags_to_remove.retain(|tag| !desired_tags.contains(tag));
-    let mut tags_to_add = desired_tags.clone();
-    tags_to_add.retain(|tag| !asana_task.asana_task.tags.contains(tag));
-
-    for tag in tags_to_remove {
-      self
-        .remove_tag_from_task(&task.gid, &tag.gid)
-        .await
-        .wrap_err("failed to remove tag from task")?;
-    }
-    for tag in tags_to_add {
-      self
-        .add_tag_to_task(&task.gid, &tag.gid)
-        .await
-        .wrap_err("failed to add tag to task")?;
-    }
-
-    Ok(true)
+    Ok(task)
   }
 
-  async fn remove_tag_from_task(
+  pub async fn remove_tag_from_task(
     &self,
     task_gid: &str,
     tag_gid: &str,
@@ -366,7 +267,11 @@ impl AsanaClient {
     Ok(())
   }
 
-  async fn add_tag_to_task(&self, task_gid: &str, tag_gid: &str) -> Result<()> {
+  pub async fn add_tag_to_task(
+    &self,
+    task_gid: &str,
+    tag_gid: &str,
+  ) -> Result<()> {
     let url = format!("https://app.asana.com/api/1.0/tasks/{task_gid}/addTag");
 
     let request_payload = serde_json::json!({
@@ -655,6 +560,22 @@ impl AsanaTask {
   }
 }
 
+/// Renders the notes for a new task: a link to the PCO event, then the
+/// task's state as JSON between `>>>>` and `<<<<` markers.
+pub fn render_notes(state: &CanonTask) -> String {
+  let pco_view_task_url = format!(
+    "https://calendar.planningcenteronline.com/events/{}",
+    state.event_id
+  );
+
+  format!(
+    "<body><a href=\"{pco_view_task_url}\">PCO Event \
+     Link</a>\n\n----------\n<code>&gt;&gt;&gt;&gt; {} \
+     &lt;&lt;&lt;&lt;</code></body>",
+    serde_json::to_string(state).unwrap(),
+  )
+}
+
 /// A task from the Asana API that has been linked to a PCO event.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct AsanaLinkedTask {
@@ -662,7 +583,8 @@ pub struct AsanaLinkedTask {
   pub canon_task: CanonTask,
 }
 
-fn substitute_embedded_canon_task_in_description(
+/// Replaces the state embedded in a task's notes.
+pub fn substitute_embedded_canon_task_in_description(
   description: &str,
   canon_task: &CanonTask,
 ) -> String {
