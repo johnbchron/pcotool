@@ -96,7 +96,10 @@ fn plan_update(
   }
 
   let name_changed = stored.name != desired.name;
-  let due_date_changed = stored.due_date != desired.due_date;
+  // only the date matters in Asana; a time change on the same day just
+  // updates the stored state
+  let due_date_changed =
+    rules::due_on(stored.due_date) != rules::due_on(desired.due_date);
 
   let current_tags: HashSet<AsanaTag> =
     existing.asana_task.tags.iter().cloned().collect();
@@ -348,14 +351,29 @@ mod tests {
   }
 
   #[test]
-  fn bug_time_change_on_same_day_flags_due_date() {
+  fn time_change_on_same_day_only_updates_notes() {
     let stored = canon("Service", DUE, &[ma()]);
     let desired = canon("Service", "2026-07-05T16:00:00Z", &[ma()]);
     let existing = existing(&stored, &[ma()]);
 
     let update = update(plan(&desired, Some(&existing), &meta()));
 
-    assert_eq!(update.due_on, NaiveDate::from_ymd_opt(2026, 7, 5));
+    assert_eq!(update.name, None);
+    assert_eq!(update.due_on, None);
+    assert_eq!(update.add_tags, vec![]);
+    assert_eq!(update.remove_tags, vec![]);
+    assert!(update.html_notes.contains("2026-07-05T16:00:00Z"));
+  }
+
+  #[test]
+  fn date_change_flags_due_date() {
+    let stored = canon("Service", DUE, &[ma()]);
+    let desired = canon("Service", "2026-07-12T14:00:00Z", &[ma()]);
+    let existing = existing(&stored, &[ma()]);
+
+    let update = update(plan(&desired, Some(&existing), &meta()));
+
+    assert_eq!(update.due_on, NaiveDate::from_ymd_opt(2026, 7, 12));
     assert_eq!(update.add_tags, vec![meta().updated_due_date]);
   }
 
