@@ -1,84 +1,54 @@
-use std::fmt::Debug;
+use std::time::Duration;
 
 use chrono::NaiveDate;
 use color_eyre::{
   Section, SectionExt,
   eyre::{Report, Result, WrapErr, eyre},
 };
-use reqwest::Response;
-use serde::{Deserialize, Serialize};
+use reqwest::{Method, RequestBuilder, Response, StatusCode};
+use serde::{Deserialize, de::DeserializeOwned};
 use tracing::instrument;
 
 use super::{AsanaTag, AsanaTask, TagSet};
 use crate::secrets::Secrets;
 
+const API_URL: &str = "https://app.asana.com/api/1.0";
 const TASK_OPT_FIELDS: &str = "name,html_notes,tags,tags.name";
+/// The largest page size Asana allows.
+const PAGE_SIZE: &str = "100";
 
-/// The error type returned by the Asana API.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct AsanaError {
-  pub message: String,
-  pub help:    Option<String>,
-  pub phrase:  Option<String>,
+/// An error in an Asana error response.
+#[derive(Clone, Debug, Deserialize)]
+#[allow(dead_code, reason = "help and phrase are only read through Debug")]
+struct AsanaError {
+  message: String,
+  help:    Option<String>,
+  phrase:  Option<String>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct AsanaNextPage {
-  pub offset: String,
-  pub path:   String,
-  pub uri:    String,
+/// The body of an Asana error response.
+#[derive(Debug, Deserialize)]
+struct ErrorBody {
+  errors: Vec<AsanaError>,
 }
 
-/// A generic wrapper type around Asana responses.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(untagged)]
-pub enum AsanaResponse<T>
-where
-  T: Debug,
-{
-  Success {
-    data:      T,
-    next_page: Option<AsanaNextPage>,
-  },
-  Error {
-    errors: Vec<AsanaError>,
-  },
+/// The cursor for the next page of a list response.
+#[derive(Debug, Deserialize)]
+struct NextPage {
+  offset: String,
 }
 
-fn error_from_asana_errors(errors: Vec<AsanaError>) -> Report {
-  let mut error = eyre!("asana error");
-  for err in errors {
-    error = error.section(format!("{err:#?}"));
-  }
-  error
+/// The body of a successful Asana response.
+#[derive(Debug, Deserialize)]
+struct Body<T> {
+  data:      T,
+  #[serde(default)]
+  next_page: Option<NextPage>,
 }
 
-impl<T> AsanaResponse<T>
-where
-  T: Debug + for<'a> serde::Deserialize<'a>,
-{
-  /// Convert the response into a [`color_eyre`] result.
-  pub fn into_result(self) -> Result<T> {
-    match self {
-      AsanaResponse::Success { data, .. } => Ok(data),
-      AsanaResponse::Error { errors } => Err(error_from_asana_errors(errors)),
-    }
-  }
-
-  /// Decode a response as an Asana response.
-  pub async fn decode_response(input: Response) -> Result<Self> {
-    let text_resp = input
-      .text()
-      .await
-      .wrap_err("failed to decode response as utf-8 plaintext")?;
-    let resp = serde_json::from_str::<AsanaResponse<T>>(&text_resp)
-      .wrap_err("failed to parse response")
-      .with_section(|| text_resp.header("Original Response:"))?;
-    Ok(resp)
-  }
-}
-
-/// A client for interacting with the Asana API.
+/// A client for the Asana API.
+///
+/// It knows the API, not the sync: callers decide what to create and change.
 pub struct AsanaClient {
   client:    reqwest::Client,
   secrets:   Secrets,
@@ -95,70 +65,75 @@ impl AsanaClient {
     }
   }
 
-  async fn send_request<T>(
+  /// Starts an authenticated request to an API path.
+  fn request(&self, method: Method, path: &str) -> RequestBuilder {
+    self
+      .client
+      .request(method, format!("{API_URL}{path}"))
+      .bearer_auth(&self.secrets.asana_pat)
+  }
+
+  /// Sends a request and decodes a successful response.
+  async fn send<T: DeserializeOwned>(
     &self,
-    req: reqwest::RequestBuilder,
-  ) -> Result<AsanaResponse<T>>
-  where
-    T: Debug + for<'a> serde::Deserialize<'a>,
-  {
+    req: RequestBuilder,
+  ) -> Result<Body<T>> {
     let permit = self
       .semaphore
       .acquire()
       .await
       .wrap_err("failed to acquire semaphore")?;
-    let resp = req.send().await.wrap_err("failed to fetch")?;
+    let resp = req.send().await.wrap_err("failed to send request")?;
     drop(permit);
 
-    AsanaResponse::decode_response(resp).await
+    decode(resp).await
   }
 
-  /// Fetch tasks in the PCOTool project from the Asana API.
-  #[instrument(skip(self))]
-  async fn get_tasks(
+  /// Fetches every page of a list endpoint.
+  async fn get_all<T: DeserializeOwned>(
     &self,
-    offset: Option<&str>,
-  ) -> Result<AsanaResponse<Vec<AsanaTask>>> {
-    let url = format!(
-      "https://app.asana.com/api/1.0/projects/{project_gid}/tasks",
-      project_gid = self.secrets.asana_project_gid
-    );
-
-    let mut req = self
-      .client
-      .get(&url)
-      .bearer_auth(&self.secrets.asana_pat)
-      .query(&[("opt_fields", TASK_OPT_FIELDS), ("limit", "25")]);
-    if let Some(offset) = offset {
-      req = req.query(&[("offset", offset)])
-    }
-
-    self.send_request(req).await
-  }
-
-  /// Fetch all tasks in the PCOTool project from the Asana API.
-  #[instrument(skip(self))]
-  pub async fn get_all_tasks(&self) -> Result<Vec<AsanaTask>> {
-    let mut resp = self.get_tasks(None).await?;
-    let mut results: Vec<AsanaTask> = vec![];
+    path: &str,
+    query: &[(&str, &str)],
+  ) -> Result<Vec<T>> {
+    let mut results = Vec::new();
+    let mut offset: Option<String> = None;
 
     loop {
-      let (mut data, next_page) = match resp {
-        AsanaResponse::Success { data, next_page } => (data, next_page),
-        AsanaResponse::Error { errors } => {
-          return Err(error_from_asana_errors(errors));
-        }
-      };
+      let mut req = self
+        .request(Method::GET, path)
+        .query(query)
+        .query(&[("limit", PAGE_SIZE)]);
+      if let Some(offset) = &offset {
+        req = req.query(&[("offset", offset)]);
+      }
 
-      results.append(&mut data);
-      let Some(next_page) = next_page else {
-        break;
-      };
-
-      resp = self.get_tasks(Some(&next_page.offset)).await?;
+      let body: Body<Vec<T>> = self.send(req).await?;
+      results.extend(body.data);
+      match body.next_page {
+        Some(next_page) => offset = Some(next_page.offset),
+        None => break,
+      }
     }
 
     Ok(results)
+  }
+
+  /// Fetch every task in the project.
+  #[instrument(skip(self))]
+  pub async fn get_all_tasks(&self) -> Result<Vec<AsanaTask>> {
+    let path = format!("/projects/{}/tasks", self.secrets.asana_project_gid);
+    self
+      .get_all(&path, &[("opt_fields", TASK_OPT_FIELDS)])
+      .await
+  }
+
+  /// Fetch every tag in the workspace.
+  #[instrument(skip(self))]
+  pub async fn get_all_tags(&self) -> Result<TagSet> {
+    let workspace = self.secrets.asana_workspace_gid.to_string();
+    let tags: Vec<AsanaTag> =
+      self.get_all("/tags", &[("workspace", &workspace)]).await?;
+    Ok(TagSet::new(tags))
   }
 
   /// Create a task in the project. Subtasks are added separately.
@@ -170,9 +145,7 @@ impl AsanaClient {
     due_on: NaiveDate,
     tag_gids: &[&str],
   ) -> Result<AsanaTask> {
-    let url = "https://app.asana.com/api/1.0/tasks";
-
-    let request_payload = serde_json::json!({
+    let payload = serde_json::json!({
       "data": {
         "html_notes": html_notes,
         "name": name,
@@ -183,15 +156,12 @@ impl AsanaClient {
         "due_on": due_on.to_string(),
       },
     });
-
     let req = self
-      .client
-      .post(url)
+      .request(Method::POST, "/tasks")
       .query(&[("opt_fields", TASK_OPT_FIELDS)])
-      .bearer_auth(&self.secrets.asana_pat)
-      .json(&request_payload);
+      .json(&payload);
 
-    let task: AsanaTask = self.send_request(req).await?.into_result()?;
+    let task: AsanaTask = self.send(req).await?.data;
     tracing::Span::current().record("task_gid", &task.gid);
     tracing::info!("created task");
 
@@ -207,92 +177,73 @@ impl AsanaClient {
     name: Option<&str>,
     due_on: Option<NaiveDate>,
   ) -> Result<AsanaTask> {
-    let url = format!("https://app.asana.com/api/1.0/tasks/{task_gid}");
-
-    let mut request_payload = serde_json::json!({
+    let mut payload = serde_json::json!({
       "data": {
         "html_notes": html_notes,
       },
     });
     if let Some(name) = name {
-      request_payload["data"]["name"] = serde_json::json!(name);
+      payload["data"]["name"] = serde_json::json!(name);
     }
     if let Some(due_on) = due_on {
-      request_payload["data"]["due_on"] = serde_json::json!(due_on.to_string());
+      payload["data"]["due_on"] = serde_json::json!(due_on.to_string());
     }
-
     let req = self
-      .client
-      .put(url)
+      .request(Method::PUT, &format!("/tasks/{task_gid}"))
       .query(&[("opt_fields", TASK_OPT_FIELDS)])
-      .bearer_auth(&self.secrets.asana_pat)
-      .json(&request_payload);
+      .json(&payload);
 
-    let task: AsanaTask = self.send_request(req).await?.into_result()?;
+    let task: AsanaTask = self.send(req).await?.data;
     tracing::info!("updated task");
 
     Ok(task)
   }
 
+  /// Remove a tag from a task.
   pub async fn remove_tag_from_task(
     &self,
     task_gid: &str,
     tag_gid: &str,
   ) -> Result<()> {
-    let url =
-      format!("https://app.asana.com/api/1.0/tasks/{task_gid}/removeTag");
-
-    let request_payload = serde_json::json!({
-      "data": {
-        "tag": tag_gid,
-      },
-    });
-
-    let req = self
-      .client
-      .post(url)
-      .bearer_auth(&self.secrets.asana_pat)
-      .json(&request_payload);
-
-    let permit = self
-      .semaphore
-      .acquire()
-      .await
-      .wrap_err("failed to acquire semaphore")?;
-    let _resp = req.send().await.wrap_err("failed to fetch")?;
-    drop(permit);
-
-    Ok(())
+    self.change_tag(task_gid, "removeTag", tag_gid).await
   }
 
+  /// Add a tag to a task.
   pub async fn add_tag_to_task(
     &self,
     task_gid: &str,
     tag_gid: &str,
   ) -> Result<()> {
-    let url = format!("https://app.asana.com/api/1.0/tasks/{task_gid}/addTag");
+    self.change_tag(task_gid, "addTag", tag_gid).await
+  }
 
-    let request_payload = serde_json::json!({
-      "data": {
-        "tag": tag_gid,
-      },
-    });
-
+  async fn change_tag(
+    &self,
+    task_gid: &str,
+    action: &str,
+    tag_gid: &str,
+  ) -> Result<()> {
+    let payload = serde_json::json!({ "data": { "tag": tag_gid } });
     let req = self
-      .client
-      .post(url)
-      .bearer_auth(&self.secrets.asana_pat)
-      .json(&request_payload);
+      .request(Method::POST, &format!("/tasks/{task_gid}/{action}"))
+      .json(&payload);
 
-    let permit = self
-      .semaphore
-      .acquire()
-      .await
-      .wrap_err("failed to acquire semaphore")?;
-    req.send().await.wrap_err("failed to fetch")?;
-    drop(permit);
-
+    let _: Body<serde::de::IgnoredAny> = self.send(req).await?;
     Ok(())
+  }
+
+  /// List the subtasks of a task.
+  pub async fn list_subtasks(
+    &self,
+    parent_task_gid: &str,
+  ) -> Result<Vec<AsanaTask>> {
+    self
+      .get_all(&format!("/tasks/{parent_task_gid}/subtasks"), &[(
+        "opt_fields",
+        TASK_OPT_FIELDS,
+      )])
+      .await
+      .wrap_err("failed to list subtasks")
   }
 
   /// Create a subtask, retrying transient failures (5xx, 429, transport
@@ -330,8 +281,8 @@ impl AsanaClient {
           }
         };
 
-      let delay = retry_after
-        .unwrap_or_else(|| std::time::Duration::from_secs(1 << attempt));
+      let delay =
+        retry_after.unwrap_or_else(|| Duration::from_secs(1 << attempt));
       tracing::warn!(
         attempt,
         ?delay,
@@ -340,8 +291,11 @@ impl AsanaClient {
       tokio::time::sleep(delay).await;
 
       // the failed request may have gone through anyway
-      if let Some(existing) =
-        self.find_subtask_by_name(parent_task_gid, name).await?
+      if let Some(existing) = self
+        .list_subtasks(parent_task_gid)
+        .await?
+        .into_iter()
+        .find(|t| t.name == name)
       {
         tracing::Span::current().record("task_gid", &existing.gid);
         tracing::info!("subtask already exists after failed request");
@@ -355,22 +309,11 @@ impl AsanaClient {
     parent_task_gid: &str,
     name: &str,
   ) -> Result<SubtaskAttempt> {
-    let url = format!(
-      "https://app.asana.com/api/1.0/tasks/{parent_task_gid}/subtasks",
-    );
-
-    let request_payload = serde_json::json!({
-      "data": {
-        "name": name,
-      },
-    });
-
+    let payload = serde_json::json!({ "data": { "name": name } });
     let req = self
-      .client
-      .post(url)
+      .request(Method::POST, &format!("/tasks/{parent_task_gid}/subtasks"))
       .query(&[("opt_fields", TASK_OPT_FIELDS)])
-      .bearer_auth(&self.secrets.asana_pat)
-      .json(&request_payload);
+      .json(&payload);
 
     let permit = self
       .semaphore
@@ -381,7 +324,7 @@ impl AsanaClient {
       Ok(resp) => resp,
       Err(e) => {
         return Ok(SubtaskAttempt::Retryable {
-          error:       Report::new(e).wrap_err("failed to fetch"),
+          error:       Report::new(e).wrap_err("failed to send request"),
           retry_after: None,
         });
       }
@@ -389,108 +332,17 @@ impl AsanaClient {
     drop(permit);
 
     let status = resp.status();
-    let retry_after = resp
-      .headers()
-      .get(reqwest::header::RETRY_AFTER)
-      .and_then(|v| v.to_str().ok())
-      .and_then(|v| v.parse::<u64>().ok())
-      .map(std::time::Duration::from_secs);
-    let retryable = status.is_server_error()
-      || status == reqwest::StatusCode::TOO_MANY_REQUESTS;
+    let retry_after = retry_after(&resp);
+    let retryable =
+      status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS;
 
-    match AsanaResponse::<AsanaTask>::decode_response(resp)
-      .await
-      .and_then(AsanaResponse::into_result)
-    {
-      Ok(task) => Ok(SubtaskAttempt::Created(task)),
-      Err(error) if retryable => Ok(SubtaskAttempt::Retryable {
-        error: error.wrap_err(format!("HTTP {status}")),
-        retry_after,
-      }),
-      Err(error) => Err(error.wrap_err(format!("HTTP {status}"))),
+    match decode::<AsanaTask>(resp).await {
+      Ok(body) => Ok(SubtaskAttempt::Created(body.data)),
+      Err(error) if retryable => {
+        Ok(SubtaskAttempt::Retryable { error, retry_after })
+      }
+      Err(error) => Err(error),
     }
-  }
-
-  /// Find an existing subtask of `parent_task_gid` with the given name.
-  async fn find_subtask_by_name(
-    &self,
-    parent_task_gid: &str,
-    name: &str,
-  ) -> Result<Option<AsanaTask>> {
-    let subtasks = self.list_subtasks(parent_task_gid).await?;
-    Ok(subtasks.into_iter().find(|t| t.name == name))
-  }
-
-  /// List the subtasks of a task (the first 100).
-  pub async fn list_subtasks(
-    &self,
-    parent_task_gid: &str,
-  ) -> Result<Vec<AsanaTask>> {
-    let url = format!(
-      "https://app.asana.com/api/1.0/tasks/{parent_task_gid}/subtasks",
-    );
-
-    let req = self
-      .client
-      .get(url)
-      .bearer_auth(&self.secrets.asana_pat)
-      .query(&[("opt_fields", TASK_OPT_FIELDS), ("limit", "100")]);
-
-    let subtasks: Vec<AsanaTask> = self
-      .send_request(req)
-      .await?
-      .into_result()
-      .wrap_err("failed to list subtasks")?;
-
-    Ok(subtasks)
-  }
-
-  /// Fetch tags from the Asana API.
-  #[instrument(skip(self))]
-  async fn get_tags(
-    &self,
-    offset: Option<&str>,
-  ) -> Result<AsanaResponse<Vec<AsanaTag>>> {
-    let url = "https://app.asana.com/api/1.0/tags";
-
-    let mut req = self
-      .client
-      .get(url)
-      .bearer_auth(&self.secrets.asana_pat)
-      .query(&[
-        ("limit", "100"),
-        ("workspace", &self.secrets.asana_workspace_gid.to_string()),
-      ]);
-    if let Some(offset) = offset {
-      req = req.query(&[("offset", offset)])
-    }
-
-    self.send_request(req).await
-  }
-
-  /// Fetch every tag in the workspace.
-  #[instrument(skip(self))]
-  pub async fn get_all_tags(&self) -> Result<TagSet> {
-    let mut resp = self.get_tags(None).await?;
-    let mut results: Vec<AsanaTag> = vec![];
-
-    loop {
-      let (mut data, next_page) = match resp {
-        AsanaResponse::Success { data, next_page } => (data, next_page),
-        AsanaResponse::Error { errors } => {
-          return Err(error_from_asana_errors(errors));
-        }
-      };
-
-      results.append(&mut data);
-      let Some(next_page) = next_page else {
-        break;
-      };
-
-      resp = self.get_tags(Some(&next_page.offset)).await?;
-    }
-
-    Ok(TagSet::new(results))
   }
 }
 
@@ -499,6 +351,76 @@ enum SubtaskAttempt {
   Created(AsanaTask),
   Retryable {
     error:       Report,
-    retry_after: Option<std::time::Duration>,
+    retry_after: Option<Duration>,
   },
+}
+
+/// Checks a response's status and decodes its body.
+async fn decode<T: DeserializeOwned>(resp: Response) -> Result<Body<T>> {
+  let status = resp.status();
+  let text = resp
+    .text()
+    .await
+    .wrap_err("failed to decode response as utf-8 plaintext")?;
+
+  if !status.is_success() {
+    return Err(error_from_response(status, &text));
+  }
+
+  serde_json::from_str(&text)
+    .wrap_err("failed to parse response")
+    .with_section(|| text.header("Original Response:"))
+}
+
+/// Builds a report for an unsuccessful response.
+fn error_from_response(status: StatusCode, text: &str) -> Report {
+  match serde_json::from_str::<ErrorBody>(text) {
+    Ok(body) => {
+      let messages: Vec<_> =
+        body.errors.iter().map(|e| e.message.as_str()).collect();
+      let error = eyre!("asana error: HTTP {status}: {}", messages.join("; "));
+      body
+        .errors
+        .into_iter()
+        .fold(error, |error, err| error.section(format!("{err:#?}")))
+    }
+    Err(_) => eyre!("asana error: HTTP {status}")
+      .with_section(|| text.to_string().header("Original Response:")),
+  }
+}
+
+/// The delay a response asks for before retrying, if any.
+fn retry_after(resp: &Response) -> Option<Duration> {
+  resp
+    .headers()
+    .get(reqwest::header::RETRY_AFTER)
+    .and_then(|v| v.to_str().ok())
+    .and_then(|v| v.parse::<u64>().ok())
+    .map(Duration::from_secs)
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn error_report_includes_status_and_asana_errors() {
+    let report = error_from_response(
+      StatusCode::BAD_REQUEST,
+      r#"{"errors":[{"message":"tag: Not a recognized ID: 123"},{"message":"x"}]}"#,
+    );
+
+    assert_eq!(
+      report.to_string(),
+      "asana error: HTTP 400 Bad Request: tag: Not a recognized ID: 123; x"
+    );
+  }
+
+  #[test]
+  fn error_report_for_unparseable_body() {
+    let report =
+      error_from_response(StatusCode::BAD_GATEWAY, "<html>bad gateway</html>");
+
+    assert_eq!(report.to_string(), "asana error: HTTP 502 Bad Gateway");
+  }
 }
