@@ -13,8 +13,7 @@ use serde::{Deserialize, Serialize};
 use tokio_stream::StreamExt;
 
 use self::{
-  args::Args, asana::AsanaClient, pco::PcoEventWithRequestedResources,
-  secrets::Secrets,
+  args::Args, asana::AsanaClient, pco::EventSnapshot, secrets::Secrets,
 };
 
 pub type DateTimeUtc = chrono::DateTime<chrono::Utc>;
@@ -31,39 +30,30 @@ pub struct CanonTask {
   resource_tags: HashSet<asana::AsanaTag>,
 }
 
-/// Builds the [`CanonTask`] for a PCO event and its requested resources.
+/// Builds the [`CanonTask`] for a PCO event.
 async fn pco_items_to_canon_task(
-  event: PcoEventWithRequestedResources,
+  event: EventSnapshot,
   asana_client: impl Deref<Target = AsanaClient>,
 ) -> Result<CanonTask> {
-  let name = event.event.get_attribute("name").unwrap_or_else(|| {
-    tracing::warn!("failed to find event name for event: {}", event.event.id);
-    format!("Nameless Asana Event: {}", event.event.id)
+  let name = event.name.unwrap_or_else(|| {
+    tracing::warn!("failed to find event name for event: {}", event.id);
+    format!("Nameless Asana Event: {}", event.id)
   });
 
-  let due_date = event
-    .instances
-    .iter()
-    .filter_map(|i| {
-      i.get_attribute("starts_at")
-        .and_then(|s| chrono::DateTime::parse_from_rfc3339(&s).ok())
-    })
-    .min()
-    .unwrap_or_else(|| {
-      tracing::warn!("failed to find due date for event: {}", event.event.id);
-      chrono::Utc::now().into()
-    });
+  let due_date =
+    event
+      .instance_starts
+      .iter()
+      .copied()
+      .min()
+      .unwrap_or_else(|| {
+        tracing::warn!("failed to find due date for event: {}", event.id);
+        chrono::Utc::now()
+      });
 
   let resource_names = event
-    .requested_resources
+    .resource_names
     .iter()
-    .filter_map(|r| {
-      let name = r.get_attribute("name");
-      if name.is_none() {
-        tracing::warn!("failed to find resource name for resource: {}", r.id);
-      }
-      name
-    })
     .filter_map(|name| asana::TRACKED_RESOURCES.get(name.as_str()))
     .map(|v| v.to_string())
     .collect::<Vec<String>>();
@@ -79,9 +69,9 @@ async fn pco_items_to_canon_task(
   let resource_tags = resource_tags.into_iter().collect();
 
   Ok(CanonTask {
-    event_id: event.event.id.clone(),
+    event_id: event.id,
     name,
-    due_date: due_date.into(),
+    due_date,
     resource_tags,
   })
 }

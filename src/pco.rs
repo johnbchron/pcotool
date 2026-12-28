@@ -1,26 +1,20 @@
 pub mod client;
+mod snapshot;
 
 use std::{collections::HashMap, sync::Arc};
 
 use color_eyre::eyre::Result;
 use futures::{StreamExt, TryStreamExt};
-use serde::{Deserialize, Serialize};
 
 use self::client::{PcoClient, PcoObject};
+pub use self::snapshot::EventSnapshot;
 
 pub const PCO_CONCURRENCY: usize = 5;
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct PcoEventWithRequestedResources {
-  pub event:               PcoObject,
-  pub instances:           Vec<PcoObject>,
-  pub requested_resources: Vec<PcoObject>,
-}
 
 #[tracing::instrument(skip(client))]
 pub async fn find_relevant_events(
   client: Arc<PcoClient>,
-) -> Result<Vec<PcoEventWithRequestedResources>> {
+) -> Result<Vec<EventSnapshot>> {
   let start_date = chrono::Utc::now();
   let end_date = start_date + chrono::Duration::weeks(8);
 
@@ -83,14 +77,11 @@ pub async fn find_relevant_events(
             .buffer_unordered(PCO_CONCURRENCY)
             .try_collect::<Vec<PcoObject>>()
             .await?;
-          Ok(PcoEventWithRequestedResources {
-            event:               event.clone(),
-            instances:           event_id_event_instance_map
-              .get(&event.id)
-              .cloned()
-              .unwrap_or_default(),
-            requested_resources: resources,
-          })
+          let instances = event_id_event_instance_map
+            .get(&event.id)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+          Ok(EventSnapshot::from_objects(&event, instances, &resources))
         }
       }
     })
