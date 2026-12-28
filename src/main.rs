@@ -98,9 +98,9 @@ async fn main() -> Result<()> {
   setup_tracing();
   color_eyre::install()?;
 
-  let asana_client = Arc::new(crate::asana::AsanaClient::new(Secrets::new()?));
-
-  let pco_client = Arc::new(pco::client::PcoClient::new(Secrets::new()?));
+  let secrets = Secrets::new()?;
+  let asana_client = Arc::new(crate::asana::AsanaClient::new(secrets.clone()));
+  let pco_client = Arc::new(pco::client::PcoClient::new(secrets));
   let events = futures::stream::iter(
     pco::find_relevant_events(pco_client).await?.into_iter(),
   )
