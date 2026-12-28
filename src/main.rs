@@ -1,6 +1,8 @@
 mod args;
 mod asana;
+mod model;
 mod pco;
+mod rules;
 mod secrets;
 mod setup_tracing;
 
@@ -8,71 +10,15 @@ use std::{collections::HashSet, sync::Arc};
 
 use clap::Parser;
 use color_eyre::eyre::{Result, WrapErr};
-use serde::{Deserialize, Serialize};
 
 use self::{
   args::Args,
-  asana::{AsanaClient, MetaTags, TagSet},
-  pco::EventSnapshot,
+  asana::{AsanaClient, MetaTags},
+  model::CanonTask,
   secrets::Secrets,
 };
 
 pub type DateTimeUtc = chrono::DateTime<chrono::Utc>;
-
-/// The state of an Asana task as derived from its PCO event.
-///
-/// This is also embedded as JSON in the task's notes, so that the next sync
-/// can tell what changed.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct CanonTask {
-  event_id:      String,
-  name:          String,
-  due_date:      DateTimeUtc,
-  resource_tags: HashSet<asana::AsanaTag>,
-}
-
-/// Builds the [`CanonTask`] for a PCO event.
-fn pco_items_to_canon_task(event: EventSnapshot, tags: &TagSet) -> CanonTask {
-  let name = event.name.unwrap_or_else(|| {
-    tracing::warn!("failed to find event name for event: {}", event.id);
-    format!("Nameless Asana Event: {}", event.id)
-  });
-
-  let due_date =
-    event
-      .instance_starts
-      .iter()
-      .copied()
-      .min()
-      .unwrap_or_else(|| {
-        tracing::warn!("failed to find due date for event: {}", event.id);
-        chrono::Utc::now()
-      });
-
-  let resource_names = event
-    .resource_names
-    .iter()
-    .filter_map(|name| asana::TRACKED_RESOURCES.get(name.as_str()))
-    .map(|v| v.to_string())
-    .collect::<Vec<String>>();
-
-  let mut resource_tags = HashSet::new();
-  for resource in resource_names {
-    match tags.by_name(&resource) {
-      Some(tag) => {
-        resource_tags.insert(tag.clone());
-      }
-      None => tracing::warn!("failed to find tag for resource: {resource}"),
-    }
-  }
-
-  CanonTask {
-    event_id: event.id,
-    name,
-    due_date,
-    resource_tags,
-  }
-}
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -95,11 +41,13 @@ async fn main() -> Result<()> {
     .wrap_err("failed to fetch tags")?;
   let meta_tags = Arc::new(MetaTags::resolve(&tags)?);
 
-  let events = pco::find_relevant_events(pco_client)
-    .await?
-    .into_iter()
-    .map(|event| pco_items_to_canon_task(event, &tags))
-    .collect::<Vec<_>>();
+  let now = chrono::Utc::now();
+  let events =
+    pco::find_relevant_events(pco_client, now, now + rules::LOOKAHEAD)
+      .await?
+      .into_iter()
+      .map(|event| rules::canon_task(event, &tags, now))
+      .collect::<Vec<_>>();
 
   tracing::info!("fetching tasks...");
   let tasks = asana_client.get_all_tasks().await?;

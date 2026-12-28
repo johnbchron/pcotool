@@ -6,68 +6,14 @@ use color_eyre::{
   Section, SectionExt,
   eyre::{Report, Result, WrapErr, eyre},
 };
-use phf::phf_map;
 use reqwest::Response;
 use serde::{Deserialize, Serialize};
 use tracing::instrument;
 
 pub use self::tags::{MetaTags, TagSet};
-use crate::{CanonTask, secrets::Secrets};
+use crate::{model::CanonTask, rules, secrets::Secrets};
 
 const TASK_OPT_FIELDS: &str = "name,html_notes,tags,tags.name";
-
-pub static TRACKED_RESOURCES: phf::Map<&'static str, &'static str> = phf_map! {
-  "CONNECT" => "Connect",
-  "Kids Auditorium" => "KA",
-  "Kids Lobby" => "KA Lobby",
-  "Main Auditorium" => "MA",
-  "Main Lobby" => "MA Lobby",
-  "Room 400" => "400",
-  "Room 500" => "500",
-  "Second Floor Classroom" => "2nd Floor",
-
-  "ADS Room" => "ADS",
-  "Underground Auditorium" => "UA",
-
-  "Digital Recorder" => "Portable",
-  "Graphics Computer" => "Portable",
-  "Lighting System" => "Portable",
-  "Livestream Encoder" => "Portable",
-  "Portable Battery" => "Portable",
-  "Powerpoint Clicker" => "Portable",
-  "Proj. Screen - Large" => "Portable",
-  "Proj. Screen - Medium" => "Portable",
-  "Projector - Large" => "Portable",
-  "Projector - Medium" => "Portable",
-  "Projector Accessories" => "Portable",
-  "Projector Stand" => "Portable",
-  "Sound Box - Large #1" => "Portable",
-  "Sound Box - Large #2" => "Portable",
-  "Sound Box - Large #3" => "Portable",
-  "Sound Box - Small #1" => "Soundbox",
-  "Sound Box - Small #2" => "Soundbox",
-  "Sound Box - Small #3" => "Soundbox",
-  "Sound System - Large" => "Portable",
-  "Sound System - Medium" => "Portable",
-  "Stage squares" => "Portable",
-  "Translation Equip" => "Portable",
-  "Video Camera" => "Portable",
-};
-
-const SUBTASK_LIST: &[&str] = &[
-  "PCO Info",
-  "Pre-Production Email",
-  "Concept Meeting",
-  "Final Meeting",
-  "Train/Schedule Tech",
-  "Setup Streaming",
-  "Equipment List",
-  "Equipment Check Out",
-  "Equipment Check In",
-  "Follow Up",
-  "Send recording link",
-  "Save to Library",
-];
 
 /// The error type returned by the Asana API.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -245,9 +191,7 @@ impl AsanaClient {
     tags.push(meta.new.gid.clone());
 
     // YYYY-MM-DD
-    let cst_due_date =
-      event.due_date.with_timezone(&chrono_tz::America::Chicago);
-    let due_on = cst_due_date.format("%Y-%m-%d").to_string();
+    let due_on = rules::due_on(event.due_date).to_string();
 
     let request_payload = serde_json::json!({
       "data": {
@@ -272,7 +216,7 @@ impl AsanaClient {
     tracing::Span::current().record("task_gid", &task.gid);
     tracing::info!("created task");
 
-    for subtask_name in SUBTASK_LIST.iter().rev() {
+    for subtask_name in rules::SUBTASKS.iter().rev() {
       self
         .create_subtask(&task.gid, subtask_name)
         .await

@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use color_eyre::eyre::{OptionExt, Result};
 
 use super::AsanaTag;
+use crate::rules;
 
 /// All tags in the workspace, fetched once per run.
 #[derive(Clone, Debug)]
@@ -50,10 +51,10 @@ impl MetaTags {
   /// Looks up every meta tag, failing if any is missing.
   pub fn resolve(tags: &TagSet) -> Result<Self> {
     Ok(Self {
-      new:               tags.require("New")?,
-      updated_name:      tags.require("Updated Name")?,
-      updated_resources: tags.require("Updated Resources")?,
-      updated_due_date:  tags.require("Updated Due Date")?,
+      new:               tags.require(rules::NEW_TAG)?,
+      updated_name:      tags.require(rules::UPDATED_NAME_TAG)?,
+      updated_resources: tags.require(rules::UPDATED_RESOURCES_TAG)?,
+      updated_due_date:  tags.require(rules::UPDATED_DUE_DATE_TAG)?,
     })
   }
 }

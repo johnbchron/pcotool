@@ -8,16 +8,16 @@ use futures::{StreamExt, TryStreamExt};
 
 use self::client::{PcoClient, PcoObject};
 pub use self::snapshot::EventSnapshot;
+use crate::DateTimeUtc;
 
 pub const PCO_CONCURRENCY: usize = 5;
 
 #[tracing::instrument(skip(client))]
 pub async fn find_relevant_events(
   client: Arc<PcoClient>,
+  start_date: DateTimeUtc,
+  end_date: DateTimeUtc,
 ) -> Result<Vec<EventSnapshot>> {
-  let start_date = chrono::Utc::now();
-  let end_date = start_date + chrono::Duration::weeks(8);
-
   let event_instances = client
     .fetch_all_event_instances_in_range(start_date, end_date)
     .await?
