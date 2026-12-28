@@ -79,15 +79,29 @@ pub fn parse_notes(html_notes: &str) -> Result<CanonTask, StateError> {
 }
 
 /// Replaces the state in a task's notes, keeping everything around it.
+///
+/// If the markers are missing, a new state block is added at the end of the
+/// notes instead.
 pub fn replace_state(html_notes: &str, state: &CanonTask) -> String {
-  let start =
-    html_notes.find(START_MARKER_HTML).unwrap_or(0) + START_MARKER_HTML.len();
-  let end = html_notes.find(END_MARKER_HTML).unwrap_or(html_notes.len());
+  let json = serde_json::to_string(state).unwrap();
 
-  let mut new_notes = html_notes[..start].to_string();
-  new_notes.push_str(&format!(" {} ", serde_json::to_string(state).unwrap()));
-  new_notes.push_str(&html_notes[end..]);
-  new_notes
+  if let Some(start) = html_notes.find(START_MARKER_HTML)
+    && let Some(len) = html_notes[start..].find(END_MARKER_HTML)
+  {
+    let end = start + len + END_MARKER_HTML.len();
+    return format!(
+      "{}{START_MARKER_HTML} {json} {END_MARKER_HTML}{}",
+      &html_notes[..start],
+      &html_notes[end..]
+    );
+  }
+
+  let block =
+    format!("\n<code>{START_MARKER_HTML} {json} {END_MARKER_HTML}</code>");
+  match html_notes.rfind("</body>") {
+    Some(i) => format!("{}{block}{}", &html_notes[..i], &html_notes[i..]),
+    None => format!("<body>{html_notes}{block}</body>"),
+  }
 }
 
 #[cfg(test)]
@@ -164,5 +178,25 @@ mod tests {
     assert_eq!(parse_notes(&replaced).unwrap(), state("Sunday Service"));
     assert!(replaced.starts_with("<body><a href="));
     assert!(replaced.ends_with("\nNotes added by hand.</body>"));
+  }
+
+  #[test]
+  fn replace_state_adds_block_when_markers_are_missing() {
+    let notes = "<body>Someone rewrote these notes.</body>";
+
+    let replaced = replace_state(notes, &state("Service"));
+
+    assert!(replaced.starts_with("<body>Someone rewrote these notes.\n<code>"));
+    assert_eq!(parse_notes(&replaced).unwrap(), state("Service"));
+  }
+
+  #[test]
+  fn replace_state_handles_short_or_partial_notes() {
+    for notes in ["", "hi", "<body>&lt;&lt;&lt;&lt; &gt;&gt;&gt;&gt;</body>"] {
+      let replaced = replace_state(notes, &state("Service"));
+      assert!(
+        replaced.contains(&serde_json::to_string(&state("Service")).unwrap())
+      );
+    }
   }
 }
