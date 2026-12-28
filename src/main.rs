@@ -2,6 +2,7 @@ mod args;
 mod asana;
 mod pco;
 mod secrets;
+mod setup_tracing;
 
 use std::{collections::HashSet, ops::Deref, sync::Arc};
 
@@ -11,27 +12,10 @@ use futures::TryStreamExt;
 use pco::PcoEventWithRequestedResources;
 use serde::{Deserialize, Serialize};
 use tokio_stream::StreamExt;
-use tracing::instrument;
 
 use self::{args::Args, secrets::Secrets};
 
 pub type DateTimeUtc = chrono::DateTime<chrono::Utc>;
-
-fn setup_tracing() {
-  use tracing_error::ErrorLayer;
-  use tracing_subscriber::{EnvFilter, fmt, prelude::*};
-
-  let fmt_layer = fmt::layer().with_target(false);
-  let filter_layer = EnvFilter::try_from_default_env()
-    .or_else(|_| EnvFilter::try_new("pcotool=debug"))
-    .unwrap();
-
-  tracing_subscriber::registry()
-    .with(filter_layer)
-    .with(fmt_layer)
-    .with(ErrorLayer::default())
-    .init();
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CanonTask {
@@ -96,12 +80,11 @@ async fn pco_items_to_canon_task(
 }
 
 #[tokio::main]
-#[instrument]
 async fn main() -> Result<()> {
   let args = Args::parse();
 
-  setup_tracing();
   color_eyre::install()?;
+  self::setup_tracing::setup_tracing().wrap_err("failed to setup tracing")?;
 
   if args.dry_run {
     tracing::info!("dry run: no changes will be made in Asana");
