@@ -3,7 +3,7 @@
 use color_eyre::eyre::{Result, WrapErr};
 
 use crate::{
-  asana::{AsanaClient, AsanaTag},
+  asana::{self, AsanaClient, AsanaTag, StoredState},
   plan::{NewTask, TaskPlan, TaskUpdate},
 };
 
@@ -37,6 +37,7 @@ pub fn log_dry_run(plan: &TaskPlan) {
       due_on = ?update.due_on.map(|d| d.to_string()),
       add_tags = ?tag_names(&update.add_tags),
       remove_tags = ?tag_names(&update.remove_tags),
+      subtasks = update.subtasks.len(),
       "dry run: would update task",
     ),
   }
@@ -49,19 +50,40 @@ async fn create(asana: &AsanaClient, new: NewTask) -> Result<()> {
     .create_task(&new.name, &new.html_notes, new.due_on, &tag_gids)
     .await?;
 
-  // new subtasks go to the top of the list, so add them in reverse
-  for subtask_name in new.subtasks.iter().rev() {
-    asana
-      .create_subtask(&task.gid, subtask_name)
-      .await
-      .wrap_err("failed to create subtask")?;
-  }
+  create_missing_subtasks(asana, &task.gid, &new.subtasks, &[]).await?;
+
+  // only now is the task complete; until this succeeds, later runs will
+  // finish its subtasks
+  let html_notes =
+    asana::replace_state(&task.html_notes, &StoredState::complete(new.state));
+  asana
+    .update_task(&task.gid, &html_notes, None, None)
+    .await
+    .wrap_err("failed to mark subtasks as complete")?;
 
   Ok(())
 }
 
 #[tracing::instrument(skip_all, fields(event_id = update.event_id))]
 async fn apply_update(asana: &AsanaClient, update: TaskUpdate) -> Result<()> {
+  // subtasks first, so that the notes only stop marking them pending once
+  // they all exist
+  if !update.subtasks.is_empty() {
+    let existing: Vec<String> = asana
+      .list_subtasks(&update.task_gid)
+      .await?
+      .into_iter()
+      .map(|t| t.name)
+      .collect();
+    create_missing_subtasks(
+      asana,
+      &update.task_gid,
+      &update.subtasks,
+      &existing,
+    )
+    .await?;
+  }
+
   let task = asana
     .update_task(
       &update.task_gid,
@@ -84,6 +106,23 @@ async fn apply_update(asana: &AsanaClient, update: TaskUpdate) -> Result<()> {
       .wrap_err("failed to add tag to task")?;
   }
 
+  Ok(())
+}
+
+/// Creates the subtasks in `names` that aren't in `existing`.
+async fn create_missing_subtasks(
+  asana: &AsanaClient,
+  task_gid: &str,
+  names: &[String],
+  existing: &[String],
+) -> Result<()> {
+  // new subtasks go to the top of the list, so add them in reverse
+  for name in names.iter().rev().filter(|n| !existing.contains(n)) {
+    asana
+      .create_subtask(task_gid, name)
+      .await
+      .wrap_err("failed to create subtask")?;
+  }
   Ok(())
 }
 

@@ -8,7 +8,7 @@ use std::collections::HashSet;
 use chrono::NaiveDate;
 
 use crate::{
-  asana::{self, AsanaLinkedTask, AsanaTag, MetaTags},
+  asana::{self, AsanaLinkedTask, AsanaTag, MetaTags, StoredState},
   model::CanonTask,
   rules,
 };
@@ -25,6 +25,9 @@ pub enum TaskPlan {
 pub struct NewTask {
   pub event_id:   String,
   pub name:       String,
+  /// The task's state, to write once all subtasks exist.
+  pub state:      CanonTask,
+  /// The initial notes, with the subtasks marked pending.
   pub html_notes: String,
   pub due_on:     NaiveDate,
   /// Tags to add: the resource tags sorted by GID, then the "New" tag.
@@ -48,6 +51,9 @@ pub struct TaskUpdate {
   pub add_tags:    Vec<AsanaTag>,
   /// Tags to remove, sorted by GID.
   pub remove_tags: Vec<AsanaTag>,
+  /// Subtasks that should exist, in order, for a task that may be missing
+  /// some. Empty if the task's subtasks are complete.
+  pub subtasks:    Vec<String>,
 }
 
 /// Decides what to do for one event, given its desired state and the
@@ -78,10 +84,14 @@ fn plan_create(desired: &CanonTask, meta: &MetaTags) -> Option<NewTask> {
   Some(NewTask {
     event_id: desired.event_id.clone(),
     name: desired.name.clone(),
-    html_notes: asana::render_notes(desired),
+    state: desired.clone(),
+    html_notes: asana::render_notes(&StoredState {
+      task:             desired.clone(),
+      subtasks_pending: true,
+    }),
     due_on: rules::due_on(desired.due_date),
     tags,
-    subtasks: rules::SUBTASKS.iter().map(|s| s.to_string()).collect(),
+    subtasks: subtasks(),
   })
 }
 
@@ -93,7 +103,7 @@ fn plan_update(
   // a task whose event no longer requests any tracked resources is still
   // updated, so the change gets flagged
   let stored = &existing.canon_task;
-  if stored == desired {
+  if stored == desired && !existing.subtasks_pending {
     return None;
   }
 
@@ -137,12 +147,24 @@ fn plan_update(
   Some(TaskUpdate {
     event_id:    desired.event_id.clone(),
     task_gid:    existing.asana_task.gid.clone(),
-    html_notes:  asana::replace_state(&existing.asana_task.html_notes, desired),
+    html_notes:  asana::replace_state(
+      &existing.asana_task.html_notes,
+      &StoredState::complete(desired.clone()),
+    ),
     name:        name_changed.then(|| desired.name.clone()),
     due_on:      due_date_changed.then(|| rules::due_on(desired.due_date)),
     add_tags:    sorted(desired_tags.difference(&current_tags).cloned()),
     remove_tags: sorted(current_tags.difference(&desired_tags).cloned()),
+    subtasks:    if existing.subtasks_pending {
+      subtasks()
+    } else {
+      Vec::new()
+    },
   })
+}
+
+fn subtasks() -> Vec<String> {
+  rules::SUBTASKS.iter().map(|s| s.to_string()).collect()
 }
 
 fn sorted(tags: impl IntoIterator<Item = AsanaTag>) -> Vec<AsanaTag> {
@@ -194,13 +216,14 @@ mod tests {
   /// An existing task whose notes hold `stored` and which has `tags`.
   fn existing(stored: &CanonTask, tags: &[AsanaTag]) -> AsanaLinkedTask {
     AsanaLinkedTask {
-      asana_task: AsanaTask {
+      asana_task:       AsanaTask {
         gid:        "t1".to_string(),
         name:       stored.name.clone(),
-        html_notes: asana::render_notes(stored),
+        html_notes: asana::render_notes(&StoredState::complete(stored.clone())),
         tags:       tags.to_vec(),
       },
-      canon_task: stored.clone(),
+      canon_task:       stored.clone(),
+      subtasks_pending: false,
     }
   }
 
@@ -227,7 +250,14 @@ mod tests {
     assert_eq!(new.tags, vec![ma(), ka(), meta().new]);
     assert_eq!(new.subtasks.first().map(String::as_str), Some("PCO Info"));
     assert_eq!(new.subtasks.len(), rules::SUBTASKS.len());
-    assert_eq!(new.html_notes, asana::render_notes(&desired));
+    assert_eq!(new.state, desired);
+    assert_eq!(
+      new.html_notes,
+      asana::render_notes(&StoredState {
+        task:             desired.clone(),
+        subtasks_pending: true,
+      })
+    );
   }
 
   #[test]
@@ -260,7 +290,10 @@ mod tests {
     assert_eq!(update.remove_tags, vec![]);
     assert_eq!(
       update.html_notes,
-      asana::replace_state(&existing.asana_task.html_notes, &desired)
+      asana::replace_state(
+        &existing.asana_task.html_notes,
+        &StoredState::complete(desired.clone())
+      )
     );
   }
 
@@ -381,5 +414,35 @@ mod tests {
 
     assert_eq!(update.add_tags, vec![meta().updated_resources]);
     assert_eq!(update.remove_tags, vec![ma()]);
+  }
+
+  #[test]
+  fn finishes_subtasks_of_partially_created_task() {
+    let stored = canon("Service", DUE, &[ma()]);
+    let mut existing = existing(&stored, &[ma(), meta().new]);
+    existing.subtasks_pending = true;
+
+    let update = update(plan(&stored, Some(&existing), &meta()));
+
+    assert_eq!(update.subtasks.len(), rules::SUBTASKS.len());
+    assert_eq!(update.name, None);
+    assert_eq!(update.add_tags, vec![]);
+    assert_eq!(update.remove_tags, vec![]);
+    // the notes no longer mark the subtasks as pending
+    assert_eq!(
+      asana::state::parse_notes(&update.html_notes).unwrap(),
+      StoredState::complete(stored)
+    );
+  }
+
+  #[test]
+  fn ordinary_update_does_not_touch_subtasks() {
+    let stored = canon("Service", DUE, &[ma()]);
+    let desired = canon("Sunday Service", DUE, &[ma()]);
+    let existing = existing(&stored, &[ma()]);
+
+    let update = update(plan(&desired, Some(&existing), &meta()));
+
+    assert_eq!(update.subtasks, Vec::<String>::new());
   }
 }

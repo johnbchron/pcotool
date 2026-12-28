@@ -1,4 +1,4 @@
-mod state;
+pub mod state;
 mod tags;
 
 use std::fmt::Debug;
@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use tracing::instrument;
 
 pub use self::{
-  state::{StateError, render_notes, replace_state},
+  state::{StateError, StoredState, render_notes, replace_state},
   tags::{MetaTags, TagSet},
 };
 use crate::{model::CanonTask, secrets::Secrets};
@@ -423,6 +423,15 @@ impl AsanaClient {
     parent_task_gid: &str,
     name: &str,
   ) -> Result<Option<AsanaTask>> {
+    let subtasks = self.list_subtasks(parent_task_gid).await?;
+    Ok(subtasks.into_iter().find(|t| t.name == name))
+  }
+
+  /// List the subtasks of a task (the first 100).
+  pub async fn list_subtasks(
+    &self,
+    parent_task_gid: &str,
+  ) -> Result<Vec<AsanaTask>> {
     let url = format!(
       "https://app.asana.com/api/1.0/tasks/{parent_task_gid}/subtasks",
     );
@@ -439,7 +448,7 @@ impl AsanaClient {
       .into_result()
       .wrap_err("failed to list subtasks")?;
 
-    Ok(subtasks.into_iter().find(|t| t.name == name))
+    Ok(subtasks)
   }
 
   /// Fetch tags from the Asana API.
@@ -520,9 +529,10 @@ impl AsanaTask {
   /// Convert the task into a linked task, if its notes hold a sync state.
   pub fn into_linked_task(self) -> Option<AsanaLinkedTask> {
     match state::parse_notes(&self.html_notes) {
-      Ok(canon_task) => Some(AsanaLinkedTask {
-        asana_task: self,
-        canon_task,
+      Ok(state) => Some(AsanaLinkedTask {
+        asana_task:       self,
+        canon_task:       state.task,
+        subtasks_pending: state.subtasks_pending,
       }),
       Err(StateError::NoCodeElement) => None,
       Err(e) => {
@@ -539,6 +549,8 @@ impl AsanaTask {
 /// A task from the Asana API that has been linked to a PCO event.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct AsanaLinkedTask {
-  pub asana_task: AsanaTask,
-  pub canon_task: CanonTask,
+  pub asana_task:       AsanaTask,
+  pub canon_task:       CanonTask,
+  /// Whether the task may still be missing some of its subtasks.
+  pub subtasks_pending: bool,
 }
