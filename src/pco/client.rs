@@ -150,7 +150,8 @@ impl PcoClient {
     start: DateTimeUtc,
     end: DateTimeUtc,
   ) -> Result<impl Stream<Item = Result<PcoObject>>> {
-    let (tx, rx) = mpsc::channel(100); // Create a channel with a buffer size of 100
+    let (tx, rx) = mpsc::channel(100); // Create a channel with a buffer size of
+                                       // 100
 
     let initial_response = self
       .fetch_event_instances_in_range(start, end, None)
@@ -238,6 +239,7 @@ impl PcoResponse {
       }
     }
   }
+
   pub fn into_single(self) -> Result<PcoObject> {
     match self {
       PcoResponse::Single { data } => Ok(data),
