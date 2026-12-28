@@ -104,6 +104,7 @@ fn plan_update(
     meta.new.clone(),
     meta.updated_name.clone(),
     meta.updated_resources.clone(),
+    meta.updated_due_date.clone(),
   ]);
 
   let mut desired_tags = desired.resource_tags.clone();
@@ -323,17 +324,15 @@ mod tests {
   // the tests below pin down known bugs; each fix updates its test
 
   #[test]
-  fn bug_updated_due_date_tag_counts_as_resource_change() {
+  fn updated_due_date_tag_is_not_a_resource_change() {
     let stored = canon("Service", DUE, &[ma()]);
     let desired = canon("Sunday Service", DUE, &[ma()]);
     let existing = existing(&stored, &[ma(), meta().updated_due_date]);
 
     let update = update(plan(&desired, Some(&existing), &meta()));
 
-    assert_eq!(update.add_tags, vec![
-      meta().updated_name,
-      meta().updated_resources
-    ]);
+    assert_eq!(update.add_tags, vec![meta().updated_name]);
+    assert_eq!(update.remove_tags, vec![]);
   }
 
   #[test]
