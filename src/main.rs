@@ -40,7 +40,7 @@ impl Args {
 
 fn setup_tracing() {
   use tracing_error::ErrorLayer;
-  use tracing_subscriber::{fmt, prelude::*, EnvFilter};
+  use tracing_subscriber::{EnvFilter, fmt, prelude::*};
 
   let fmt_layer = fmt::layer().with_target(false);
   let filter_layer = EnvFilter::try_from_default_env()
@@ -264,11 +264,7 @@ async fn main() -> Result<()> {
 }
 
 fn s(count: impl Into<usize>) -> &'static str {
-  if count.into() != 1 {
-    "s"
-  } else {
-    ""
-  }
+  if count.into() != 1 { "s" } else { "" }
 }
 
 /// Sorted tag names, for readable logs.

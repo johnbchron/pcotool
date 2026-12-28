@@ -4,15 +4,15 @@ use std::{
 };
 
 use color_eyre::{
-  eyre::{Result, WrapErr},
   Section, SectionExt,
+  eyre::{Result, WrapErr},
 };
 use phf::phf_map;
 use reqwest::Response;
 use serde::{Deserialize, Serialize};
 use tracing::instrument;
 
-use crate::{secrets::Secrets, CanonTask};
+use crate::{CanonTask, secrets::Secrets};
 
 const TASK_OPT_FIELDS: &str = "name,html_notes,tags,tags.name";
 

@@ -2,17 +2,17 @@ use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use chrono::SecondsFormat;
 use color_eyre::{
-  eyre::{OptionExt, Result, WrapErr},
   Section, SectionExt,
+  eyre::{OptionExt, Result, WrapErr},
 };
 use futures::Stream;
 use serde::{Deserialize, Serialize};
-use tokio::sync::{mpsc, Mutex, Semaphore};
+use tokio::sync::{Mutex, Semaphore, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
 use tracing::instrument;
 
 use super::PCO_CONCURRENCY;
-use crate::{secrets::Secrets, DateTimeUtc};
+use crate::{DateTimeUtc, secrets::Secrets};
 
 const URL_PREFIX: &str = "https://api.planningcenteronline.com/calendar/v2";
 
@@ -150,8 +150,7 @@ impl PcoClient {
     start: DateTimeUtc,
     end: DateTimeUtc,
   ) -> Result<impl Stream<Item = Result<PcoObject>>> {
-    let (tx, rx) = mpsc::channel(100); // Create a channel with a buffer size of
-                                       // 100
+    let (tx, rx) = mpsc::channel(100);
 
     let initial_response = self
       .fetch_event_instances_in_range(start, end, None)
