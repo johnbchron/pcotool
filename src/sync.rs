@@ -11,7 +11,7 @@ use std::{
 
 use color_eyre::eyre::{Result, WrapErr};
 use futures::StreamExt;
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, OwnedMutexGuard, RwLock};
 
 use crate::{
   DateTimeUtc,
@@ -51,6 +51,9 @@ pub struct Syncer {
   meta:    MetaTags,
   /// Linked tasks by event ID, kept up to date as tasks change.
   tasks:   RwLock<HashMap<String, AsanaLinkedTask>>,
+  /// Makes reconciles of the same event wait for each other, so that an
+  /// event can't get two tasks.
+  locks:   EventLocks,
   /// Log plans instead of carrying them out.
   dry_run: bool,
 }
@@ -92,6 +95,7 @@ impl Syncer {
       tags,
       meta,
       tasks: RwLock::new(by_event),
+      locks: EventLocks::default(),
       dry_run,
     })
   }
@@ -103,6 +107,8 @@ impl Syncer {
     event: EventSnapshot,
     now: DateTimeUtc,
   ) -> Result<Outcome> {
+    let _guard = self.locks.lock(&event.id).await;
+
     let desired = rules::canon_task(event, &self.tags, now);
     let existing = self.tasks.read().await.get(&desired.event_id).cloned();
 
@@ -152,6 +158,26 @@ impl Syncer {
       }
     }
     Ok(summary)
+  }
+}
+
+/// A lock per event ID.
+#[derive(Default)]
+struct EventLocks {
+  locks: std::sync::Mutex<HashMap<String, Arc<Mutex<()>>>>,
+}
+
+impl EventLocks {
+  /// Waits until no one else holds the lock for `event_id`, then takes it.
+  async fn lock(&self, event_id: &str) -> OwnedMutexGuard<()> {
+    let lock = self
+      .locks
+      .lock()
+      .expect("event lock map poisoned")
+      .entry(event_id.to_string())
+      .or_default()
+      .clone();
+    lock.lock_owned().await
   }
 }
 
@@ -296,4 +322,28 @@ async fn create_missing_subtasks(
 
 fn tag_names(tags: &[AsanaTag]) -> Vec<&str> {
   tags.iter().map(|t| t.name.as_str()).collect()
+}
+
+#[cfg(test)]
+mod tests {
+  use std::time::Duration;
+
+  use super::*;
+
+  #[tokio::test]
+  async fn event_locks_serialize_the_same_event_only() {
+    let locks = EventLocks::default();
+    let short = Duration::from_millis(20);
+
+    let _held = locks.lock("42").await;
+
+    assert!(
+      tokio::time::timeout(short, locks.lock("42")).await.is_err(),
+      "a second lock on the same event should wait"
+    );
+    assert!(
+      tokio::time::timeout(short, locks.lock("43")).await.is_ok(),
+      "a lock on another event shouldn't wait"
+    );
+  }
 }
