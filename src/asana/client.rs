@@ -16,6 +16,60 @@ const API_URL: &str = "https://app.asana.com/api/1.0";
 const TASK_OPT_FIELDS: &str = "name,html_notes,tags,tags.name";
 /// The largest page size Asana allows.
 const PAGE_SIZE: &str = "100";
+/// How many times to try a request before giving up.
+const MAX_ATTEMPTS: u32 = 5;
+
+/// Whether a request is safe to repeat.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Retry {
+  /// Repeating the request has no further effect, so it's retried after
+  /// rate limits, server errors and network errors.
+  Idempotent,
+  /// Repeating the request could do something twice (like creating a task),
+  /// so it's only retried after rate limits, which Asana rejects before
+  /// doing anything.
+  RateLimitsOnly,
+}
+
+/// What kind of failure an attempt ended in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FailureKind {
+  /// Asana refused the request because of rate limits, so it had no
+  /// effect.
+  RateLimited,
+  /// A network or server error. The request may or may not have taken
+  /// effect.
+  Transient,
+  /// Retrying won't help.
+  Permanent,
+}
+
+impl FailureKind {
+  fn for_status(status: StatusCode) -> Self {
+    if status == StatusCode::TOO_MANY_REQUESTS {
+      Self::RateLimited
+    } else if status.is_server_error() {
+      Self::Transient
+    } else {
+      Self::Permanent
+    }
+  }
+
+  fn is_retryable(self, retry: Retry) -> bool {
+    match self {
+      Self::RateLimited => true,
+      Self::Transient => retry == Retry::Idempotent,
+      Self::Permanent => false,
+    }
+  }
+}
+
+/// A failed attempt at a request.
+struct Failure {
+  kind:        FailureKind,
+  error:       Report,
+  retry_after: Option<Duration>,
+}
 
 /// An error in an Asana error response.
 #[derive(Clone, Debug, Deserialize)]
@@ -73,20 +127,66 @@ impl AsanaClient {
       .bearer_auth(&self.secrets.asana_pat)
   }
 
-  /// Sends a request and decodes a successful response.
+  /// Sends a request, retrying failures as `retry` allows, and decodes a
+  /// successful response.
   async fn send<T: DeserializeOwned>(
     &self,
     req: RequestBuilder,
+    retry: Retry,
   ) -> Result<Body<T>> {
-    let permit = self
-      .semaphore
-      .acquire()
-      .await
-      .wrap_err("failed to acquire semaphore")?;
-    let resp = req.send().await.wrap_err("failed to send request")?;
+    let mut attempt = 0;
+    loop {
+      attempt += 1;
+      let failure = match self.attempt(try_clone(&req)?).await {
+        Ok(body) => return Ok(body),
+        Err(failure) => failure,
+      };
+      if !failure.kind.is_retryable(retry) {
+        return Err(failure.error);
+      }
+      if attempt >= MAX_ATTEMPTS {
+        return Err(
+          failure
+            .error
+            .wrap_err(format!("giving up after {attempt} attempts")),
+        );
+      }
+
+      let delay = failure.retry_after.unwrap_or_else(|| backoff(attempt));
+      tracing::warn!(
+        attempt,
+        ?delay,
+        "request failed, retrying: {}",
+        failure.error
+      );
+      tokio::time::sleep(delay).await;
+    }
+  }
+
+  /// Sends a request once.
+  async fn attempt<T: DeserializeOwned>(
+    &self,
+    req: RequestBuilder,
+  ) -> Result<Body<T>, Failure> {
+    let permit = self.semaphore.acquire().await.map_err(|e| Failure {
+      kind:        FailureKind::Permanent,
+      error:       Report::new(e).wrap_err("failed to acquire semaphore"),
+      retry_after: None,
+    })?;
+    let resp = req.send().await.map_err(|e| Failure {
+      kind:        FailureKind::Transient,
+      error:       Report::new(e).wrap_err("failed to send request"),
+      retry_after: None,
+    })?;
     drop(permit);
 
-    decode(resp).await
+    let kind = FailureKind::for_status(resp.status());
+    let retry_after = retry_after(&resp);
+    decode(resp).await.map_err(|error| Failure {
+      kind,
+      error,
+      retry_after,
+    })
   }
 
   /// Fetches every page of a list endpoint.
@@ -107,7 +207,7 @@ impl AsanaClient {
         req = req.query(&[("offset", offset)]);
       }
 
-      let body: Body<Vec<T>> = self.send(req).await?;
+      let body: Body<Vec<T>> = self.send(req, Retry::Idempotent).await?;
       results.extend(body.data);
       match body.next_page {
         Some(next_page) => offset = Some(next_page.offset),
@@ -161,7 +261,7 @@ impl AsanaClient {
       .query(&[("opt_fields", TASK_OPT_FIELDS)])
       .json(&payload);
 
-    let task: AsanaTask = self.send(req).await?.data;
+    let task: AsanaTask = self.send(req, Retry::RateLimitsOnly).await?.data;
     tracing::Span::current().record("task_gid", &task.gid);
     tracing::info!("created task");
 
@@ -193,7 +293,7 @@ impl AsanaClient {
       .query(&[("opt_fields", TASK_OPT_FIELDS)])
       .json(&payload);
 
-    let task: AsanaTask = self.send(req).await?.data;
+    let task: AsanaTask = self.send(req, Retry::Idempotent).await?.data;
     tracing::info!("updated task");
 
     Ok(task)
@@ -228,7 +328,10 @@ impl AsanaClient {
       .request(Method::POST, &format!("/tasks/{task_gid}/{action}"))
       .json(&payload);
 
-    let _: Body<serde::de::IgnoredAny> = self.send(req).await?;
+    // adding a tag that's already there, or removing one that isn't, does
+    // nothing, so these are safe to repeat
+    let _: Body<serde::de::IgnoredAny> =
+      self.send(req, Retry::Idempotent).await?;
     Ok(())
   }
 
@@ -246,56 +349,62 @@ impl AsanaClient {
       .wrap_err("failed to list subtasks")
   }
 
-  /// Create a subtask, retrying transient failures (5xx, 429, transport
-  /// errors) with exponential backoff.
+  /// Create a subtask, retrying failures with exponential backoff.
   ///
-  /// Subtask creation is not idempotent: a request that times out may still
-  /// have succeeded server-side. Before each retry we check whether a subtask
-  /// with this name already exists and return it instead of creating a
-  /// duplicate.
+  /// Subtask creation is not idempotent: a request that fails with a
+  /// network or server error may still have succeeded. Before retrying one
+  /// of those, we check whether a subtask with this name already exists and
+  /// return it instead of creating a duplicate.
   #[instrument(skip(self), fields(task_gid))]
   pub async fn create_subtask(
     &self,
     parent_task_gid: &str,
     name: &str,
   ) -> Result<AsanaTask> {
-    const MAX_ATTEMPTS: u32 = 5;
+    let payload = serde_json::json!({ "data": { "name": name } });
+    let req = self
+      .request(Method::POST, &format!("/tasks/{parent_task_gid}/subtasks"))
+      .query(&[("opt_fields", TASK_OPT_FIELDS)])
+      .json(&payload);
 
     let mut attempt = 0;
     loop {
       attempt += 1;
-      let (error, retry_after) =
-        match self.try_create_subtask(parent_task_gid, name).await? {
-          SubtaskAttempt::Created(task) => {
-            tracing::Span::current().record("task_gid", &task.gid);
-            tracing::info!("created subtask");
-            return Ok(task);
-          }
-          SubtaskAttempt::Retryable { error, retry_after } => {
-            if attempt >= MAX_ATTEMPTS {
-              return Err(error.wrap_err(format!(
-                "giving up on subtask after {attempt} attempts"
-              )));
-            }
-            (error, retry_after)
-          }
-        };
+      let failure = match self.attempt::<AsanaTask>(try_clone(&req)?).await {
+        Ok(body) => {
+          tracing::Span::current().record("task_gid", &body.data.gid);
+          tracing::info!("created subtask");
+          return Ok(body.data);
+        }
+        Err(failure) => failure,
+      };
+      if !failure.kind.is_retryable(Retry::Idempotent) {
+        return Err(failure.error);
+      }
+      if attempt >= MAX_ATTEMPTS {
+        return Err(
+          failure
+            .error
+            .wrap_err(format!("giving up on subtask after {attempt} attempts")),
+        );
+      }
 
-      let delay =
-        retry_after.unwrap_or_else(|| Duration::from_secs(1 << attempt));
+      let delay = failure.retry_after.unwrap_or_else(|| backoff(attempt));
       tracing::warn!(
         attempt,
         ?delay,
-        "transient error creating subtask, retrying: {error}"
+        "transient error creating subtask, retrying: {}",
+        failure.error
       );
       tokio::time::sleep(delay).await;
 
       // the failed request may have gone through anyway
-      if let Some(existing) = self
-        .list_subtasks(parent_task_gid)
-        .await?
-        .into_iter()
-        .find(|t| t.name == name)
+      if failure.kind == FailureKind::Transient
+        && let Some(existing) = self
+          .list_subtasks(parent_task_gid)
+          .await?
+          .into_iter()
+          .find(|t| t.name == name)
       {
         tracing::Span::current().record("task_gid", &existing.gid);
         tracing::info!("subtask already exists after failed request");
@@ -303,57 +412,19 @@ impl AsanaClient {
       }
     }
   }
-
-  async fn try_create_subtask(
-    &self,
-    parent_task_gid: &str,
-    name: &str,
-  ) -> Result<SubtaskAttempt> {
-    let payload = serde_json::json!({ "data": { "name": name } });
-    let req = self
-      .request(Method::POST, &format!("/tasks/{parent_task_gid}/subtasks"))
-      .query(&[("opt_fields", TASK_OPT_FIELDS)])
-      .json(&payload);
-
-    let permit = self
-      .semaphore
-      .acquire()
-      .await
-      .wrap_err("failed to acquire semaphore")?;
-    let resp = match req.send().await {
-      Ok(resp) => resp,
-      Err(e) => {
-        return Ok(SubtaskAttempt::Retryable {
-          error:       Report::new(e).wrap_err("failed to send request"),
-          retry_after: None,
-        });
-      }
-    };
-    drop(permit);
-
-    let status = resp.status();
-    let retry_after = retry_after(&resp);
-    let retryable =
-      status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS;
-
-    match decode::<AsanaTask>(resp).await {
-      Ok(body) => Ok(SubtaskAttempt::Created(body.data)),
-      Err(error) if retryable => {
-        Ok(SubtaskAttempt::Retryable { error, retry_after })
-      }
-      Err(error) => Err(error),
-    }
-  }
 }
 
-/// The outcome of a single subtask creation attempt.
-enum SubtaskAttempt {
-  Created(AsanaTask),
-  Retryable {
-    error:       Report,
-    retry_after: Option<Duration>,
-  },
+/// Copies a request so it can be sent again.
+fn try_clone(req: &RequestBuilder) -> Result<RequestBuilder> {
+  // only streaming bodies can't be cloned, and we never send those
+  req
+    .try_clone()
+    .ok_or_else(|| eyre!("request body can't be cloned for retrying"))
 }
+
+/// The delay before retrying after `attempt` failed attempts: 2, 4, 8...
+/// seconds.
+fn backoff(attempt: u32) -> Duration { Duration::from_secs(1 << attempt) }
 
 /// Checks a response's status and decodes its body.
 async fn decode<T: DeserializeOwned>(resp: Response) -> Result<Body<T>> {
@@ -414,6 +485,42 @@ mod tests {
       report.to_string(),
       "asana error: HTTP 400 Bad Request: tag: Not a recognized ID: 123; x"
     );
+  }
+
+  #[test]
+  fn classifies_failures_by_status() {
+    use FailureKind::*;
+
+    assert_eq!(
+      FailureKind::for_status(StatusCode::TOO_MANY_REQUESTS),
+      RateLimited
+    );
+    assert_eq!(FailureKind::for_status(StatusCode::BAD_GATEWAY), Transient);
+    assert_eq!(
+      FailureKind::for_status(StatusCode::INTERNAL_SERVER_ERROR),
+      Transient
+    );
+    assert_eq!(FailureKind::for_status(StatusCode::BAD_REQUEST), Permanent);
+    assert_eq!(FailureKind::for_status(StatusCode::NOT_FOUND), Permanent);
+  }
+
+  #[test]
+  fn only_retries_rate_limits_for_non_idempotent_requests() {
+    use FailureKind::*;
+
+    assert!(RateLimited.is_retryable(Retry::Idempotent));
+    assert!(Transient.is_retryable(Retry::Idempotent));
+    assert!(!Permanent.is_retryable(Retry::Idempotent));
+
+    assert!(RateLimited.is_retryable(Retry::RateLimitsOnly));
+    assert!(!Transient.is_retryable(Retry::RateLimitsOnly));
+    assert!(!Permanent.is_retryable(Retry::RateLimitsOnly));
+  }
+
+  #[test]
+  fn backoff_doubles() {
+    assert_eq!(backoff(1), Duration::from_secs(2));
+    assert_eq!(backoff(4), Duration::from_secs(16));
   }
 
   #[test]
