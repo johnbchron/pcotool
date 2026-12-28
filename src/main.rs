@@ -1,42 +1,21 @@
+mod args;
 mod asana;
 mod pco;
 mod secrets;
 
 use std::{collections::HashSet, ops::Deref, sync::Arc};
 
+use clap::Parser;
 use color_eyre::eyre::{Context, Error, Result};
 use futures::TryStreamExt;
 use pco::PcoEventWithRequestedResources;
-use secrets::Secrets;
 use serde::{Deserialize, Serialize};
 use tokio_stream::StreamExt;
 use tracing::instrument;
 
+use self::{args::Args, secrets::Secrets};
+
 pub type DateTimeUtc = chrono::DateTime<chrono::Utc>;
-
-/// Command-line arguments.
-#[derive(Debug, Default)]
-struct Args {
-  /// Compute and log the sync plan without making changes in Asana.
-  dry_run: bool,
-}
-
-impl Args {
-  fn parse() -> Result<Self> {
-    let mut args = Self::default();
-    for arg in std::env::args().skip(1) {
-      match arg.as_str() {
-        "--dry-run" => args.dry_run = true,
-        other => {
-          return Err(color_eyre::eyre::eyre!(
-            "unknown argument: {other:?} (usage: pcotool [--dry-run])"
-          ));
-        }
-      }
-    }
-    Ok(args)
-  }
-}
 
 fn setup_tracing() {
   use tracing_error::ErrorLayer;
@@ -119,10 +98,11 @@ async fn pco_items_to_canon_task(
 #[tokio::main]
 #[instrument]
 async fn main() -> Result<()> {
+  let args = Args::parse();
+
   setup_tracing();
   color_eyre::install()?;
 
-  let args = Args::parse()?;
   if args.dry_run {
     tracing::info!("dry run: no changes will be made in Asana");
   }
