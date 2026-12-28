@@ -14,6 +14,30 @@ use tracing::instrument;
 
 pub type DateTimeUtc = chrono::DateTime<chrono::Utc>;
 
+/// Command-line arguments.
+#[derive(Debug, Default)]
+struct Args {
+  /// Compute and log the sync plan without making changes in Asana.
+  dry_run: bool,
+}
+
+impl Args {
+  fn parse() -> Result<Self> {
+    let mut args = Self::default();
+    for arg in std::env::args().skip(1) {
+      match arg.as_str() {
+        "--dry-run" => args.dry_run = true,
+        other => {
+          return Err(color_eyre::eyre::eyre!(
+            "unknown argument: {other:?} (usage: pcotool [--dry-run])"
+          ));
+        }
+      }
+    }
+    Ok(args)
+  }
+}
+
 fn setup_tracing() {
   use tracing_error::ErrorLayer;
   use tracing_subscriber::{fmt, prelude::*, EnvFilter};
@@ -98,6 +122,11 @@ async fn main() -> Result<()> {
   setup_tracing();
   color_eyre::install()?;
 
+  let args = Args::parse()?;
+  if args.dry_run {
+    tracing::info!("dry run: no changes will be made in Asana");
+  }
+
   let secrets = Secrets::new()?;
   let asana_client = Arc::new(crate::asana::AsanaClient::new(secrets.clone()));
   let pco_client = Arc::new(pco::client::PcoClient::new(secrets));
@@ -153,6 +182,33 @@ async fn main() -> Result<()> {
     tasks_to_update.len(),
     s(tasks_to_update.len()),
   );
+
+  if args.dry_run {
+    for canon_task in &tasks_to_create {
+      tracing::info!(
+        event_id = canon_task.event_id,
+        name = canon_task.name,
+        due_date = %canon_task.due_date,
+        resource_tags = ?tag_names(&canon_task.resource_tags),
+        "dry run: would create task",
+      );
+    }
+    for (canon_task, task) in &tasks_to_update {
+      tracing::info!(
+        event_id = canon_task.event_id,
+        task_gid = task.asana_task.gid,
+        old_name = task.canon_task.name,
+        new_name = canon_task.name,
+        old_due_date = %task.canon_task.due_date,
+        new_due_date = %canon_task.due_date,
+        old_resource_tags = ?tag_names(&task.canon_task.resource_tags),
+        new_resource_tags = ?tag_names(&canon_task.resource_tags),
+        "dry run: would update task",
+      );
+    }
+    tracing::info!("dry run: no changes made");
+    return Ok(());
+  }
 
   if !tasks_to_create.is_empty() {
     tracing::info!("creating tasks...");
@@ -213,4 +269,11 @@ fn s(count: impl Into<usize>) -> &'static str {
   } else {
     ""
   }
+}
+
+/// Sorted tag names, for readable logs.
+fn tag_names(tags: &HashSet<asana::AsanaTag>) -> Vec<&str> {
+  let mut names = tags.iter().map(|t| t.name.as_str()).collect::<Vec<_>>();
+  names.sort_unstable();
+  names
 }
