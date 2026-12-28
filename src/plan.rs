@@ -90,8 +90,10 @@ fn plan_update(
   existing: &AsanaLinkedTask,
   meta: &MetaTags,
 ) -> Option<TaskUpdate> {
+  // a task whose event no longer requests any tracked resources is still
+  // updated, so the change gets flagged
   let stored = &existing.canon_task;
-  if desired.resource_tags.is_empty() || stored == desired {
+  if stored == desired {
     return None;
   }
 
@@ -324,8 +326,6 @@ mod tests {
     assert_eq!(update.remove_tags, vec![tag("x1", "Urgent")]);
   }
 
-  // the tests below pin down known bugs; each fix updates its test
-
   #[test]
   fn updated_due_date_tag_is_not_a_resource_change() {
     let stored = canon("Service", DUE, &[ma()]);
@@ -378,11 +378,14 @@ mod tests {
   }
 
   #[test]
-  fn bug_removing_all_resources_leaves_task_alone() {
+  fn removing_all_resources_flags_task() {
     let stored = canon("Service", DUE, &[ma()]);
     let desired = canon("Service", DUE, &[]);
     let existing = existing(&stored, &[ma()]);
 
-    assert_eq!(plan(&desired, Some(&existing), &meta()), None);
+    let update = update(plan(&desired, Some(&existing), &meta()));
+
+    assert_eq!(update.add_tags, vec![meta().updated_resources]);
+    assert_eq!(update.remove_tags, vec![ma()]);
   }
 }
