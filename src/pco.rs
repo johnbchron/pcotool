@@ -1,6 +1,6 @@
 pub mod client;
 
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 use color_eyre::eyre::Result;
 use futures::{StreamExt, TryStreamExt};
@@ -43,7 +43,7 @@ pub async fn find_relevant_events(
           .map(|id| id.to_string())
           .map(|id| (id, ei.clone()))
       })
-      .fold(std::collections::HashMap::new(), |mut map, (id, ei)| {
+      .fold(HashMap::new(), |mut map, (id, ei)| {
         map.entry(id).or_insert_with(Vec::new).push(ei);
         map
       }),

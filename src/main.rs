@@ -7,16 +7,22 @@ mod setup_tracing;
 use std::{collections::HashSet, ops::Deref, sync::Arc};
 
 use clap::Parser;
-use color_eyre::eyre::{Context, Error, Result};
+use color_eyre::eyre::{Result, WrapErr};
 use futures::TryStreamExt;
-use pco::PcoEventWithRequestedResources;
 use serde::{Deserialize, Serialize};
 use tokio_stream::StreamExt;
 
-use self::{args::Args, secrets::Secrets};
+use self::{
+  args::Args, asana::AsanaClient, pco::PcoEventWithRequestedResources,
+  secrets::Secrets,
+};
 
 pub type DateTimeUtc = chrono::DateTime<chrono::Utc>;
 
+/// The state of an Asana task as derived from its PCO event.
+///
+/// This is also embedded as JSON in the task's notes, so that the next sync
+/// can tell what changed.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CanonTask {
   event_id:      String,
@@ -25,9 +31,10 @@ pub struct CanonTask {
   resource_tags: HashSet<asana::AsanaTag>,
 }
 
+/// Builds the [`CanonTask`] for a PCO event and its requested resources.
 async fn pco_items_to_canon_task(
   event: PcoEventWithRequestedResources,
-  asana_client: impl Deref<Target = asana::AsanaClient>,
+  asana_client: impl Deref<Target = AsanaClient>,
 ) -> Result<CanonTask> {
   let name = event.event.get_attribute("name").unwrap_or_else(|| {
     tracing::warn!("failed to find event name for event: {}", event.event.id);
@@ -57,7 +64,7 @@ async fn pco_items_to_canon_task(
       }
       name
     })
-    .filter_map(|name| crate::asana::TRACKED_RESOURCES.get(name.as_str()))
+    .filter_map(|name| asana::TRACKED_RESOURCES.get(name.as_str()))
     .map(|v| v.to_string())
     .collect::<Vec<String>>();
 
@@ -66,7 +73,7 @@ async fn pco_items_to_canon_task(
     let tag = asana_client.find_tag_by_name(&resource).await?;
     match tag {
       Some(tag) => resource_tags.push(tag),
-      None => tracing::warn!("failed to find tag for resource: {}", resource),
+      None => tracing::warn!("failed to find tag for resource: {resource}"),
     }
   }
   let resource_tags = resource_tags.into_iter().collect();
@@ -91,7 +98,7 @@ async fn main() -> Result<()> {
   }
 
   let secrets = Secrets::new()?;
-  let asana_client = Arc::new(crate::asana::AsanaClient::new(secrets.clone()));
+  let asana_client = Arc::new(AsanaClient::new(secrets.clone()));
   let pco_client = Arc::new(pco::client::PcoClient::new(secrets));
   let events = futures::stream::iter(
     pco::find_relevant_events(pco_client).await?.into_iter(),
@@ -110,7 +117,7 @@ async fn main() -> Result<()> {
     .into_iter()
     .filter_map(|t| t.into_linked_task())
     .collect::<Vec<_>>();
-  tracing::info!("fetched {} task{}", tasks.len(), s(tasks.len()));
+  tracing::info!("found {} linked task{}", tasks.len(), s(tasks.len()));
 
   tracing::info!("sorting tasks...");
   let mut tasks_to_update: Vec<(CanonTask, asana::AsanaLinkedTask)> =
@@ -182,17 +189,13 @@ async fn main() -> Result<()> {
     join_handles.push(tokio::spawn({
       let asana_client = asana_client.clone();
       async move {
-        async move {
-          asana_client
-            .create_task(canon_task)
-            .await
-            .wrap_err("failed to create task")?;
-          Ok::<_, Error>(())
+        if let Err(e) = asana_client
+          .create_task(canon_task)
+          .await
+          .wrap_err("failed to create task")
+        {
+          tracing::error!("{e:?}");
         }
-        .await
-        .map_err(|e| {
-          tracing::error!("{:?}", e);
-        })
       }
     }));
   }
@@ -207,17 +210,13 @@ async fn main() -> Result<()> {
     join_handles.push(tokio::spawn({
       let asana_client = asana_client.clone();
       async move {
-        async move {
-          asana_client
-            .update_task(task, canon_task)
-            .await
-            .wrap_err("failed to update task")?;
-          Ok::<_, Error>(())
+        if let Err(e) = asana_client
+          .update_task(task, canon_task)
+          .await
+          .wrap_err("failed to update task")
+        {
+          tracing::error!("{e:?}");
         }
-        .await
-        .map_err(|e| {
-          tracing::error!("{:?}", e);
-        })
       }
     }));
   }
@@ -226,6 +225,7 @@ async fn main() -> Result<()> {
   Ok(())
 }
 
+/// The plural suffix for `count` items.
 fn s(count: impl Into<usize>) -> &'static str {
   if count.into() != 1 { "s" } else { "" }
 }

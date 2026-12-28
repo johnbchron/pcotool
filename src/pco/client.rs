@@ -3,7 +3,7 @@ use std::{collections::HashMap, sync::Arc, time::Duration};
 use chrono::SecondsFormat;
 use color_eyre::{
   Section, SectionExt,
-  eyre::{OptionExt, Result, WrapErr},
+  eyre::{OptionExt, Report, Result, WrapErr, bail, eyre},
 };
 use futures::Stream;
 use serde::{Deserialize, Serialize};
@@ -68,18 +68,16 @@ impl PcoClient {
         .with_section(|| text_resp.header("Original Response:"))?;
 
       // handle 429 and retries
-      if let PcoResponse::Error { ref errors } = json_resp {
-        if errors.first().map(|e| e.code.as_str()) == Some("429") {
-          if retries < 10 {
-            tokio::time::sleep(Duration::from_secs(10)).await;
-            retries += 1;
-            continue;
-          } else {
-            tracing::error!("exceeded max retry count (10), aborting");
-            return Err(color_eyre::eyre::eyre!(
-              "exceeded max request retry count"
-            ));
-          }
+      if let PcoResponse::Error { ref errors } = json_resp
+        && errors.first().map(|e| e.code.as_str()) == Some("429")
+      {
+        if retries < 10 {
+          tokio::time::sleep(Duration::from_secs(10)).await;
+          retries += 1;
+          continue;
+        } else {
+          tracing::error!("exceeded max retry count (10), aborting");
+          bail!("exceeded max request retry count");
         }
       }
 
@@ -110,7 +108,7 @@ impl PcoClient {
     }
     drop(cached);
 
-    let url = format!("{URL_PREFIX}/resources/{resource_id}",);
+    let url = format!("{URL_PREFIX}/resources/{resource_id}");
     let resource = self.fetch(&url, 0).await.and_then(|r| r.into_single())?;
     self
       .cached_resources
@@ -162,10 +160,15 @@ impl PcoClient {
         .ok_or_eyre("missing total count")?
         .as_u64()
         .ok_or_eyre("total count is not a number")?,
-      _ => color_eyre::eyre::bail!("unexpected single-item response"),
+      PcoResponse::Single { .. } => {
+        return Err(eyre!("unexpected single-item response"));
+      }
+      PcoResponse::Error { errors } => {
+        return Err(error_from_pco_errors(errors));
+      }
     };
 
-    let client = Arc::new(self.clone());
+    let client = Arc::clone(self);
 
     for offset in (0..total_count).step_by(25) {
       let client = client.clone();
@@ -224,18 +227,21 @@ pub enum PcoResponse {
   },
 }
 
+/// Builds a report from the errors in a PCO error response.
+fn error_from_pco_errors(errors: Vec<PcoError>) -> Report {
+  let mut error = eyre!("pco error");
+  for err in errors {
+    error = error.section(format!("{err:#?}"));
+  }
+  error
+}
+
 impl PcoResponse {
   pub fn into_data_vec(self) -> Result<Vec<PcoObject>> {
     match self {
       PcoResponse::Single { data } => Ok(vec![data]),
       PcoResponse::Multiple { data, .. } => Ok(data),
-      PcoResponse::Error { errors } => {
-        let mut error = color_eyre::eyre::eyre!("asana error");
-        for err in errors {
-          error = error.section(format!("{:#?}", err));
-        }
-        Err(error)
-      }
+      PcoResponse::Error { errors } => Err(error_from_pco_errors(errors)),
     }
   }
 
@@ -243,15 +249,9 @@ impl PcoResponse {
     match self {
       PcoResponse::Single { data } => Ok(data),
       PcoResponse::Multiple { .. } => {
-        Err(color_eyre::eyre::eyre!("unexpected multi-item response"))
+        Err(eyre!("unexpected multi-item response"))
       }
-      PcoResponse::Error { errors } => {
-        let mut error = color_eyre::eyre::eyre!("asana error");
-        for err in errors {
-          error = error.section(format!("{:#?}", err));
-        }
-        Err(error)
-      }
+      PcoResponse::Error { errors } => Err(error_from_pco_errors(errors)),
     }
   }
 }

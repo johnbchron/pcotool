@@ -5,7 +5,7 @@ use std::{
 
 use color_eyre::{
   Section, SectionExt,
-  eyre::{Result, WrapErr},
+  eyre::{Report, Result, WrapErr, bail, eyre},
 };
 use phf::phf_map;
 use reqwest::Response;
@@ -100,12 +100,10 @@ where
   },
 }
 
-fn error_from_asana_errors(
-  errors: Vec<AsanaError>,
-) -> color_eyre::eyre::Report {
-  let mut error = color_eyre::eyre::eyre!("asana error");
+fn error_from_asana_errors(errors: Vec<AsanaError>) -> Report {
+  let mut error = eyre!("asana error");
   for err in errors {
-    error = error.section(format!("{:#?}", err));
+    error = error.section(format!("{err:#?}"));
   }
   error
 }
@@ -220,11 +218,11 @@ impl AsanaClient {
     Ok(results)
   }
 
-  /// Create an Asana task from a [`PcoInstancedEvent`].
+  /// Create an Asana task from a [`CanonTask`].
   #[instrument(skip(self, event), fields(event_id = event.event_id, task_gid))]
   pub async fn create_task(
     &self,
-    event: crate::CanonTask,
+    event: CanonTask,
   ) -> Result<Option<AsanaTask>> {
     let url = "https://app.asana.com/api/1.0/tasks";
 
@@ -301,30 +299,28 @@ impl AsanaClient {
     }
 
     let Some(new_tag) = self.find_tag_by_name("New").await? else {
-      color_eyre::eyre::bail!("failed to find \"New\" tag");
+      bail!("failed to find \"New\" tag");
     };
     let Some(updated_name_tag) = self.find_tag_by_name("Updated Name").await?
     else {
-      color_eyre::eyre::bail!("failed to find \"Updated Name\" tag");
+      bail!("failed to find \"Updated Name\" tag");
     };
     let Some(updated_resources_tag) =
       self.find_tag_by_name("Updated Resources").await?
     else {
-      color_eyre::eyre::bail!("failed to find \"Updated Resources\" tag");
+      bail!("failed to find \"Updated Resources\" tag");
     };
     let Some(updated_due_date_tag) =
       self.find_tag_by_name("Updated Due Date").await?
     else {
-      color_eyre::eyre::bail!("failed to find \"Updated Due Date\" tag");
+      bail!("failed to find \"Updated Due Date\" tag");
     };
 
-    let meta_tags: HashSet<_> = vec![
+    let meta_tags = HashSet::from([
       new_tag.clone(),
       updated_name_tag.clone(),
       updated_resources_tag.clone(),
-    ]
-    .into_iter()
-    .collect();
+    ]);
     let mut desired_tags = canon_task.resource_tags.clone();
 
     let url = format!(
@@ -418,10 +414,8 @@ impl AsanaClient {
     task_gid: &str,
     tag_gid: &str,
   ) -> Result<()> {
-    let url = format!(
-      "https://app.asana.com/api/1.0/tasks/{task_gid}/removeTag",
-      task_gid = task_gid
-    );
+    let url =
+      format!("https://app.asana.com/api/1.0/tasks/{task_gid}/removeTag");
 
     let request_payload = serde_json::json!({
       "data": {
@@ -435,7 +429,6 @@ impl AsanaClient {
       .bearer_auth(&self.secrets.asana_pat)
       .json(&request_payload);
 
-    // let _: () = self.send_request(req).await?.into_result()?;
     let permit = self
       .semaphore
       .acquire()
@@ -448,10 +441,7 @@ impl AsanaClient {
   }
 
   async fn add_tag_to_task(&self, task_gid: &str, tag_gid: &str) -> Result<()> {
-    let url = format!(
-      "https://app.asana.com/api/1.0/tasks/{task_gid}/addTag",
-      task_gid = task_gid
-    );
+    let url = format!("https://app.asana.com/api/1.0/tasks/{task_gid}/addTag");
 
     let request_payload = serde_json::json!({
       "data": {
@@ -465,7 +455,6 @@ impl AsanaClient {
       .bearer_auth(&self.secrets.asana_pat)
       .json(&request_payload);
 
-    // let _: () = self.send_request(req).await?.into_result()?;
     let permit = self
       .semaphore
       .acquire()
@@ -563,8 +552,7 @@ impl AsanaClient {
       Ok(resp) => resp,
       Err(e) => {
         return Ok(SubtaskAttempt::Retryable {
-          error:       color_eyre::eyre::Report::new(e)
-            .wrap_err("failed to fetch"),
+          error:       Report::new(e).wrap_err("failed to fetch"),
           retry_after: None,
         });
       }
@@ -664,19 +652,9 @@ impl AsanaClient {
     }
 
     let mut tag_cache = self.tag_cache.lock().await;
-    match *tag_cache {
-      Some(ref mut cache) => {
-        for tag in &results {
-          cache.insert(tag.gid.clone(), tag.clone());
-        }
-      }
-      None => {
-        let mut cache = HashMap::new();
-        for tag in &results {
-          cache.insert(tag.gid.clone(), tag.clone());
-        }
-        *tag_cache = Some(cache);
-      }
+    let cache = tag_cache.get_or_insert_with(HashMap::new);
+    for tag in &results {
+      cache.insert(tag.gid.clone(), tag.clone());
     }
 
     Ok(results)
@@ -709,7 +687,7 @@ impl AsanaClient {
 enum SubtaskAttempt {
   Created(AsanaTask),
   Retryable {
-    error:       color_eyre::eyre::Report,
+    error:       Report,
     retry_after: Option<std::time::Duration>,
   },
 }
