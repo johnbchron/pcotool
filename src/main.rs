@@ -113,12 +113,6 @@ async fn main() -> Result<()> {
   .try_collect::<Vec<_>>()
   .await?;
 
-  std::fs::write("events.json", serde_json::to_string(&events).unwrap())
-    .unwrap();
-
-  let json_data: Vec<u8> = std::fs::read("events.json").unwrap();
-  let events: Vec<CanonTask> = serde_json::from_slice(&json_data).unwrap();
-
   tracing::info!("fetching tasks...");
   let tasks = asana_client.get_all_tasks().await?;
   tracing::info!("fetched {} task{}", tasks.len(), s(tasks.len()));
