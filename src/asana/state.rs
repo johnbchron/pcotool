@@ -50,7 +50,7 @@ pub fn render_notes(state: &CanonTask) -> String {
     "<body><a href=\"{pco_view_task_url}\">PCO Event \
      Link</a>\n\n----------\n<code>{START_MARKER_HTML} {} \
      {END_MARKER_HTML}</code></body>",
-    serde_json::to_string(state).unwrap(),
+    state_json(state),
   )
 }
 
@@ -83,7 +83,7 @@ pub fn parse_notes(html_notes: &str) -> Result<CanonTask, StateError> {
 /// If the markers are missing, a new state block is added at the end of the
 /// notes instead.
 pub fn replace_state(html_notes: &str, state: &CanonTask) -> String {
-  let json = serde_json::to_string(state).unwrap();
+  let json = state_json(state);
 
   if let Some(start) = html_notes.find(START_MARKER_HTML)
     && let Some(len) = html_notes[start..].find(END_MARKER_HTML)
@@ -102,6 +102,15 @@ pub fn replace_state(html_notes: &str, state: &CanonTask) -> String {
     Some(i) => format!("{}{block}{}", &html_notes[..i], &html_notes[i..]),
     None => format!("<body>{html_notes}{block}</body>"),
   }
+}
+
+/// The state as JSON, escaped for use in HTML notes.
+fn state_json(state: &CanonTask) -> String {
+  serde_json::to_string(state)
+    .unwrap()
+    .replace('&', "&amp;")
+    .replace('<', "&lt;")
+    .replace('>', "&gt;")
 }
 
 #[cfg(test)]
@@ -194,9 +203,22 @@ mod tests {
   fn replace_state_handles_short_or_partial_notes() {
     for notes in ["", "hi", "<body>&lt;&lt;&lt;&lt; &gt;&gt;&gt;&gt;</body>"] {
       let replaced = replace_state(notes, &state("Service"));
-      assert!(
-        replaced.contains(&serde_json::to_string(&state("Service")).unwrap())
-      );
+      assert_eq!(parse_notes(&replaced).unwrap(), state("Service"));
     }
+  }
+
+  #[test]
+  fn escapes_html_in_state() {
+    let state = state("Kids & Youth <Grades 6-12>");
+
+    let notes = render_notes(&state);
+    let replaced = replace_state(&notes, &state);
+
+    assert!(
+      notes.contains("Kids &amp; Youth &lt;Grades 6-12&gt;"),
+      "{notes}"
+    );
+    assert_eq!(parse_notes(&notes).unwrap(), state);
+    assert_eq!(parse_notes(&replaced).unwrap(), state);
   }
 }
