@@ -270,7 +270,56 @@ pub struct PcoObject {
 }
 
 impl PcoObject {
+  /// Gets a string attribute.
   pub fn get_attribute(&self, key: &str) -> Option<String> {
     Some(self.attributes.as_ref()?.get(key)?.as_str()?.to_string())
+  }
+
+  /// Gets the ID of a to-one relationship, i.e.
+  /// `relationships.<name>.data.id`.
+  pub fn relationship_id(&self, name: &str) -> Option<String> {
+    let id = self
+      .relationships
+      .as_ref()?
+      .get(name)?
+      .get("data")?
+      .get("id")?;
+    Some(id.as_str()?.to_string())
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  fn object(json: serde_json::Value) -> PcoObject {
+    serde_json::from_value(json).unwrap()
+  }
+
+  #[test]
+  fn relationship_id_reads_to_one_relationship() {
+    let instance = object(serde_json::json!({
+      "type": "EventInstance",
+      "id": "1",
+      "relationships": {
+        "event": { "data": { "type": "Event", "id": "42" } },
+      },
+    }));
+
+    assert_eq!(instance.relationship_id("event").as_deref(), Some("42"));
+    assert_eq!(instance.relationship_id("resource"), None);
+  }
+
+  #[test]
+  fn relationship_id_handles_missing_or_empty_relationships() {
+    let bare = object(serde_json::json!({ "type": "Event", "id": "1" }));
+    let empty = object(serde_json::json!({
+      "type": "Event",
+      "id": "1",
+      "relationships": { "owner": { "data": null } },
+    }));
+
+    assert_eq!(bare.relationship_id("owner"), None);
+    assert_eq!(empty.relationship_id("owner"), None);
   }
 }

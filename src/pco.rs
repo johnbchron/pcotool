@@ -33,16 +33,7 @@ pub async fn find_relevant_events(
   let event_id_event_instance_map = Arc::new(
     event_instances
       .iter()
-      .filter_map(|ei| {
-        ei.relationships
-          .as_ref()
-          .and_then(|r| r.get("event"))
-          .and_then(|er| er.get("data"))
-          .and_then(|erd| erd.get("id"))
-          .and_then(|id| id.as_str())
-          .map(|id| id.to_string())
-          .map(|id| (id, ei.clone()))
-      })
+      .filter_map(|ei| Some((ei.relationship_id("event")?, ei.clone())))
       .fold(HashMap::new(), |mut map, (id, ei)| {
         map.entry(id).or_insert_with(Vec::new).push(ei);
         map
@@ -75,14 +66,7 @@ pub async fn find_relevant_events(
           // fetch the resources for each resource request
           let resources = futures::stream::iter(resource_requests)
             .map(|rr| {
-              let resource_id = rr
-                .relationships
-                .as_ref()
-                .and_then(|r| r.get("resource"))
-                .and_then(|rr| rr.get("data"))
-                .and_then(|d| d.get("id"))
-                .and_then(|id| id.as_str())
-                .map(|id| id.to_string());
+              let resource_id = rr.relationship_id("resource");
               if resource_id.is_none() {
                 tracing::warn!(
                   "failed to find resource ID for resource request: {}",
