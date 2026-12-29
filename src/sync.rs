@@ -135,8 +135,13 @@ impl Syncer {
   /// and counted, and don't stop the sweep.
   pub async fn sweep(&self, pco: Arc<PcoClient>) -> Result<SweepSummary> {
     let now = chrono::Utc::now();
-    let events =
-      pco::find_relevant_events(pco, now, now + rules::LOOKAHEAD).await?;
+    let events = pco::find_relevant_events(
+      pco,
+      now,
+      now + rules::LOOKAHEAD,
+      rules::wants_answers,
+    )
+    .await?;
     tracing::info!(events = events.len(), "fetched events");
 
     let outcomes: Vec<Result<Outcome>> = futures::stream::iter(events)

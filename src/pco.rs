@@ -3,20 +3,25 @@ mod snapshot;
 
 use std::{collections::HashMap, sync::Arc};
 
-use color_eyre::eyre::Result;
+use color_eyre::eyre::{Report, Result};
 use futures::{StreamExt, TryStreamExt};
 
 use self::client::{PcoClient, PcoObject};
-pub use self::snapshot::EventSnapshot;
+pub use self::snapshot::{EventSnapshot, RequestedResource};
 use crate::DateTimeUtc;
 
 pub const PCO_CONCURRENCY: usize = 5;
 
-#[tracing::instrument(skip(client))]
+/// Fetches the events with instances between `start_date` and `end_date`.
+///
+/// Answers to resource questions are only fetched for resources where
+/// `wants_answers` returns true, since each takes another request.
+#[tracing::instrument(skip(client, wants_answers))]
 pub async fn find_relevant_events(
   client: Arc<PcoClient>,
   start_date: DateTimeUtc,
   end_date: DateTimeUtc,
+  wants_answers: fn(&str) -> bool,
 ) -> Result<Vec<EventSnapshot>> {
   let event_instances = client
     .fetch_all_event_instances_in_range(start_date, end_date)
@@ -24,68 +29,67 @@ pub async fn find_relevant_events(
     .try_collect::<Vec<_>>()
     .await?;
 
-  let event_id_event_instance_map = Arc::new(
-    event_instances
-      .iter()
-      .filter_map(|ei| Some((ei.relationship_id("event")?, ei.clone())))
-      .fold(HashMap::new(), |mut map, (id, ei)| {
-        map.entry(id).or_insert_with(Vec::new).push(ei);
-        map
-      }),
-  );
+  let mut instances_by_event: HashMap<String, Vec<PcoObject>> = HashMap::new();
+  for instance in event_instances {
+    if let Some(id) = instance.relationship_id("event") {
+      instances_by_event.entry(id).or_default().push(instance);
+    }
+  }
 
-  futures::stream::iter(event_id_event_instance_map.keys())
-    // fetch the event for each event ID
-    // ---
-    // the client is cloned twice because we need it later, and the async
-    // block needs to own the client, but the closure is FnMut so it
-    // can't give away ownership.
-    .then({
+  futures::stream::iter(instances_by_event)
+    .map(|(id, instances)| {
       let client = client.clone();
-      move |id| {
-        let client = client.clone();
-        async move { client.fetch_event(id.to_string()).await }
+      async move {
+        let event = client.fetch_event(id).await?;
+        let resources =
+          fetch_requested_resources(&client, &event.id, wants_answers).await?;
+        Ok(EventSnapshot::from_objects(&event, &instances, resources))
       }
     })
-    // fetch the resource requests for each event
-    .map_ok({
-      let event_id_event_instance_map = event_id_event_instance_map.clone();
-      move |event| {
-        let client = client.clone();
-        let event_id_event_instance_map = event_id_event_instance_map.clone();
-        async move {
-          let resource_requests = client
-            .fetch_resource_requests_for_event(event.id.clone())
-            .await?;
-          // fetch the resources for each resource request
-          let resources = futures::stream::iter(resource_requests)
-            .map(|rr| {
-              let resource_id = rr.relationship_id("resource");
-              if resource_id.is_none() {
-                tracing::warn!(
-                  "failed to find resource ID for resource request: {}",
-                  rr.id
-                );
-              }
-              resource_id
-            })
-            .filter_map(futures::future::ready)
-            .map(move |id| {
-              let client = client.clone();
-              async move { client.fetch_resource(id).await }
-            })
-            .buffer_unordered(PCO_CONCURRENCY)
-            .try_collect::<Vec<PcoObject>>()
-            .await?;
-          let instances = event_id_event_instance_map
-            .get(&event.id)
-            .map(Vec::as_slice)
-            .unwrap_or_default();
-          Ok(EventSnapshot::from_objects(&event, instances, &resources))
-        }
-      }
-    })
-    .try_buffer_unordered(PCO_CONCURRENCY)
+    .buffer_unordered(PCO_CONCURRENCY)
     .try_collect()
     .await
+}
+
+/// Fetches the resources requested for an event, with the answers to their
+/// questions where `wants_answers` asks for them.
+async fn fetch_requested_resources(
+  client: &PcoClient,
+  event_id: &str,
+  wants_answers: fn(&str) -> bool,
+) -> Result<Vec<RequestedResource>> {
+  let resource_requests = client
+    .fetch_resource_requests_for_event(event_id.to_string())
+    .await?;
+
+  let resources = futures::stream::iter(resource_requests)
+    .filter_map(|request| {
+      let resource_id = request.relationship_id("resource");
+      if resource_id.is_none() {
+        tracing::warn!(
+          "failed to find resource ID for resource request: {}",
+          request.id
+        );
+      }
+      futures::future::ready(resource_id.map(|id| (request, id)))
+    })
+    .map(|(request, resource_id)| async move {
+      let resource = client.fetch_resource(resource_id).await?;
+      let wanted = resource
+        .get_attribute("name")
+        .is_some_and(|name| wants_answers(&name));
+      let answers = if wanted {
+        client
+          .fetch_answers_for_resource_request(&request.id)
+          .await?
+      } else {
+        Vec::new()
+      };
+      Ok::<_, Report>(RequestedResource::from_objects(&resource, &answers))
+    })
+    .buffer_unordered(PCO_CONCURRENCY)
+    .try_collect::<Vec<_>>()
+    .await?;
+
+  Ok(resources.into_iter().flatten().collect())
 }

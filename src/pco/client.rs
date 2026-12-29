@@ -180,6 +180,16 @@ impl PcoClient {
   }
 
   #[instrument(skip(self))]
+  pub async fn fetch_answers_for_resource_request(
+    &self,
+    request_id: &str,
+  ) -> Result<Vec<PcoObject>> {
+    self
+      .fetch_all(&format!("/event_resource_requests/{request_id}/answers"))
+      .await
+  }
+
+  #[instrument(skip(self))]
   pub async fn fetch_resource(&self, resource_id: String) -> Result<PcoObject> {
     let cached = self.cached_resources.lock().await;
     if let Some(resource) = cached.get(&resource_id) {

@@ -5,7 +5,7 @@ use std::collections::HashSet;
 
 use chrono::{NaiveDate, TimeDelta};
 use chrono_tz::Tz;
-use phf::phf_map;
+use phf::{phf_map, phf_set};
 
 use crate::{DateTimeUtc, asana::TagSet, model::CanonTask, pco::EventSnapshot};
 
@@ -55,6 +55,15 @@ pub static TRACKED_RESOURCES: phf::Map<&'static str, &'static str> = phf_map! {
   "Video Camera" => "Portable",
 };
 
+/// Resources whose question answers are copied into the task. Each one
+/// costs an extra PCO request per resource request.
+pub static ANSWERED_RESOURCES: phf::Set<&'static str> = phf_set! {};
+
+/// Whether to copy the answers to a resource's questions into tasks.
+pub fn wants_answers(resource_name: &str) -> bool {
+  ANSWERED_RESOURCES.contains(resource_name)
+}
+
 /// The subtasks added to every new task, in order.
 pub const SUBTASKS: &[&str] = &[
   "PCO Info",
@@ -101,9 +110,9 @@ pub fn canon_task(
 
   let mut resource_tags = HashSet::new();
   for tag_name in event
-    .resource_names
+    .resources
     .iter()
-    .filter_map(|name| TRACKED_RESOURCES.get(name.as_str()))
+    .filter_map(|resource| TRACKED_RESOURCES.get(resource.name.as_str()))
   {
     match tags.by_name(tag_name) {
       Some(tag) => {
@@ -129,7 +138,7 @@ pub fn due_on(due_date: DateTimeUtc) -> NaiveDate {
 #[cfg(test)]
 mod tests {
   use super::*;
-  use crate::asana::AsanaTag;
+  use crate::{asana::AsanaTag, pco::RequestedResource};
 
   fn tag(gid: &str, name: &str) -> AsanaTag {
     AsanaTag {
@@ -149,7 +158,13 @@ mod tests {
       id:              "42".to_string(),
       name:            name.map(str::to_string),
       instance_starts: starts.iter().map(|s| time(s)).collect(),
-      resource_names:  resources.iter().map(|s| s.to_string()).collect(),
+      resources:       resources
+        .iter()
+        .map(|name| RequestedResource {
+          name:    name.to_string(),
+          answers: Vec::new(),
+        })
+        .collect(),
     }
   }
 
