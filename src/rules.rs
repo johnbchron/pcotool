@@ -62,7 +62,21 @@ pub static TRACKED_RESOURCES: phf::Map<&'static str, &'static str> = phf_map! {
 
 /// Resources whose question answers are copied into the task. Each one
 /// costs an extra PCO request per resource request.
-pub static ANSWERED_RESOURCES: phf::Set<&'static str> = phf_set! {};
+pub static ANSWERED_RESOURCES: phf::Set<&'static str> = phf_set! {
+  "ADS Room",
+  "CONNECT",
+  "Kids Auditorium",
+  "Kids Lobby",
+  "Main Auditorium",
+  "Main Lobby",
+  "Room 400",
+  "Room 500",
+  "Second Floor Classroom",
+  "Underground Auditorium",
+
+  "Sound System - Large",
+  "Sound System - Medium",
+};
 
 /// Whether to copy the answers to a resource's questions into tasks.
 pub fn wants_answers(resource_name: &str) -> bool {
