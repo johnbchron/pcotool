@@ -16,6 +16,9 @@ use super::PCO_CONCURRENCY;
 use crate::{DateTimeUtc, secrets::Secrets};
 
 const URL_PREFIX: &str = "https://api.planningcenteronline.com/calendar/v2";
+/// The Calendar API version to use. Without one, PCO uses the version the
+/// app was registered with.
+const API_VERSION: &str = "2026-06-22";
 /// The largest page size PCO allows.
 const PAGE_SIZE: usize = 100;
 /// How many times to try a request before giving up.
@@ -98,6 +101,7 @@ impl PcoClient {
       .client
       .get(url)
       .basic_auth(&self.secrets.pco_app_id, Some(&self.secrets.pco_secret))
+      .header("X-PCO-API-Version", API_VERSION)
       .send()
       .await
       .map_err(|e| Failure {
