@@ -3,9 +3,10 @@ use std::{collections::HashMap, sync::Arc, time::Duration};
 use chrono::SecondsFormat;
 use color_eyre::{
   Section, SectionExt,
-  eyre::{OptionExt, Report, Result, WrapErr, bail, eyre},
+  eyre::{OptionExt, Report, Result, WrapErr, eyre},
 };
 use futures::Stream;
+use reqwest::{Response, StatusCode};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, Semaphore, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
@@ -15,6 +16,18 @@ use super::PCO_CONCURRENCY;
 use crate::{DateTimeUtc, secrets::Secrets};
 
 const URL_PREFIX: &str = "https://api.planningcenteronline.com/calendar/v2";
+/// How many times to try a request before giving up.
+const MAX_ATTEMPTS: u32 = 6;
+
+/// A failed attempt at a request.
+struct Failure {
+  retryable:    bool,
+  /// PCO refused the request because of rate limits, which is expected
+  /// during a sweep.
+  rate_limited: bool,
+  error:        Report,
+  retry_after:  Option<Duration>,
+}
 
 pub struct PcoClient {
   client:           reqwest::Client,
@@ -33,62 +46,104 @@ impl PcoClient {
     }
   }
 
-  async fn fetch(&self, url: &str, mut retries: u8) -> Result<PcoResponse> {
-    let _lock = self
-      .semaphore
-      .acquire()
-      .await
-      .wrap_err("failed to acquire semaphore")?;
+  /// Fetches a URL, retrying rate limits, server errors and network errors.
+  /// Every PCO request is a `GET`, so retrying is always safe.
+  async fn fetch(&self, url: &str) -> Result<PcoResponse> {
+    let mut attempt = 0;
     loop {
-      if retries == 0 {
-        tracing::debug!("fetching");
+      attempt += 1;
+      let failure = match self.attempt(url).await {
+        Ok(response) => return Ok(response),
+        Err(failure) => failure,
+      };
+      if !failure.retryable {
+        return Err(failure.error);
+      }
+      if attempt >= MAX_ATTEMPTS {
+        return Err(
+          failure
+            .error
+            .wrap_err(format!("giving up after {attempt} attempts")),
+        );
+      }
+
+      let delay = failure.retry_after.unwrap_or_else(|| backoff(attempt));
+      if failure.rate_limited {
+        tracing::debug!(attempt, ?delay, "pco rate limit hit, retrying");
       } else {
-        tracing::debug!("fetching - retries = {retries}");
+        tracing::warn!(
+          attempt,
+          ?delay,
+          "pco request failed, retrying: {}",
+          failure.error
+        );
       }
-
-      // make the request
-      let resp = self
-        .client
-        .get(url)
-        .basic_auth(
-          self.secrets.pco_app_id.clone(),
-          Some(self.secrets.pco_secret.clone()),
-        )
-        .send()
-        .await
-        .wrap_err("failed to fetch from pco")?;
-
-      // deserialize to PcoResponse
-      let text_resp = resp
-        .text()
-        .await
-        .wrap_err("failed to decode pco response as utf-8 plaintext")?;
-      let json_resp = serde_json::from_str::<PcoResponse>(&text_resp)
-        .wrap_err("failed to parse pco json response")
-        .with_section(|| text_resp.header("Original Response:"))?;
-
-      // handle 429 and retries
-      if let PcoResponse::Error { ref errors } = json_resp
-        && errors.first().map(|e| e.code.as_str()) == Some("429")
-      {
-        if retries < 10 {
-          tokio::time::sleep(Duration::from_secs(10)).await;
-          retries += 1;
-          continue;
-        } else {
-          tracing::error!("exceeded max retry count (10), aborting");
-          bail!("exceeded max request retry count");
-        }
-      }
-
-      return Ok(json_resp);
+      tokio::time::sleep(delay).await;
     }
+  }
+
+  /// Fetches a URL once. The concurrency permit is held only while the
+  /// request is in flight, not while waiting to retry.
+  async fn attempt(&self, url: &str) -> Result<PcoResponse, Failure> {
+    let permit = self.semaphore.acquire().await.map_err(|e| Failure {
+      retryable:    false,
+      rate_limited: false,
+      error:        Report::new(e).wrap_err("failed to acquire semaphore"),
+      retry_after:  None,
+    })?;
+    tracing::debug!(url, "fetching");
+    let resp = self
+      .client
+      .get(url)
+      .basic_auth(&self.secrets.pco_app_id, Some(&self.secrets.pco_secret))
+      .send()
+      .await
+      .map_err(|e| Failure {
+        retryable:    true,
+        rate_limited: false,
+        error:        Report::new(e).wrap_err("failed to fetch from pco"),
+        retry_after:  None,
+      })?;
+    let status = resp.status();
+    let retry_after = retry_after(&resp);
+    let text = resp.text().await.map_err(|e| Failure {
+      retryable:    true,
+      rate_limited: false,
+      error:        Report::new(e)
+        .wrap_err("failed to decode pco response as utf-8 plaintext"),
+      retry_after:  None,
+    })?;
+    drop(permit);
+
+    let parsed = serde_json::from_str::<PcoResponse>(&text);
+    if !status.is_success() {
+      let error = match parsed {
+        Ok(PcoResponse::Error { errors }) => error_from_pco_errors(errors),
+        _ => eyre!("pco error").section(text.header("Original Response:")),
+      };
+      return Err(Failure {
+        retryable: is_retryable(status),
+        rate_limited: status == StatusCode::TOO_MANY_REQUESTS,
+        error: error.wrap_err(format!("pco request failed: HTTP {status}")),
+        retry_after,
+      });
+    }
+
+    parsed
+      .wrap_err("failed to parse pco json response")
+      .with_section(|| text.header("Original Response:"))
+      .map_err(|error| Failure {
+        retryable: false,
+        rate_limited: false,
+        error,
+        retry_after: None,
+      })
   }
 
   #[instrument(skip(self))]
   pub async fn fetch_event(&self, id: String) -> Result<PcoObject> {
     let url = format!("{URL_PREFIX}/events/{id}");
-    self.fetch(&url, 0).await.and_then(|r| r.into_single())
+    self.fetch(&url).await.and_then(|r| r.into_single())
   }
 
   #[instrument(skip(self))]
@@ -97,7 +152,7 @@ impl PcoClient {
     event_id: String,
   ) -> Result<Vec<PcoObject>> {
     let url = format!("{URL_PREFIX}/events/{event_id}/event_resource_requests");
-    self.fetch(&url, 0).await.and_then(|r| r.into_data_vec())
+    self.fetch(&url).await.and_then(|r| r.into_data_vec())
   }
 
   #[instrument(skip(self))]
@@ -109,7 +164,7 @@ impl PcoClient {
     drop(cached);
 
     let url = format!("{URL_PREFIX}/resources/{resource_id}");
-    let resource = self.fetch(&url, 0).await.and_then(|r| r.into_single())?;
+    let resource = self.fetch(&url).await.and_then(|r| r.into_single())?;
     self
       .cached_resources
       .lock()
@@ -139,7 +194,7 @@ impl PcoClient {
       end.to_rfc3339_opts(SecondsFormat::Secs, true),
       offset.unwrap_or(0),
     );
-    self.fetch(&url, 0).await
+    self.fetch(&url).await
   }
 
   #[instrument(skip(self))]
@@ -225,6 +280,25 @@ pub enum PcoResponse {
   Error {
     errors: Vec<PcoError>,
   },
+}
+
+/// Whether a request that failed with `status` is worth retrying.
+fn is_retryable(status: StatusCode) -> bool {
+  status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error()
+}
+
+/// The delay before retrying after `attempt` failed attempts: 2, 4, 8...
+/// seconds.
+fn backoff(attempt: u32) -> Duration { Duration::from_secs(1 << attempt) }
+
+/// How long PCO asked us to wait before retrying, if it said.
+fn retry_after(resp: &Response) -> Option<Duration> {
+  resp
+    .headers()
+    .get(reqwest::header::RETRY_AFTER)
+    .and_then(|v| v.to_str().ok())
+    .and_then(|v| v.parse::<u64>().ok())
+    .map(Duration::from_secs)
 }
 
 /// Builds a report from the errors in a PCO error response.
@@ -321,5 +395,19 @@ mod tests {
 
     assert_eq!(bare.relationship_id("owner"), None);
     assert_eq!(empty.relationship_id("owner"), None);
+  }
+
+  #[test]
+  fn retries_rate_limits_and_server_errors_only() {
+    assert!(is_retryable(StatusCode::TOO_MANY_REQUESTS));
+    assert!(is_retryable(StatusCode::BAD_GATEWAY));
+    assert!(!is_retryable(StatusCode::NOT_FOUND));
+    assert!(!is_retryable(StatusCode::UNAUTHORIZED));
+  }
+
+  #[test]
+  fn backoff_doubles() {
+    assert_eq!(backoff(1), Duration::from_secs(2));
+    assert_eq!(backoff(5), Duration::from_secs(32));
   }
 }
