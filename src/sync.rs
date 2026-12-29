@@ -254,7 +254,7 @@ async fn create(asana: &AsanaClient, new: NewTask) -> Result<AsanaLinkedTask> {
 
   // only now is the task complete; until this succeeds, later runs will
   // finish its subtasks
-  let html_notes = asana::replace_state(
+  let html_notes = asana::update_notes(
     &task.html_notes,
     &StoredState::complete(new.state.clone()),
   );

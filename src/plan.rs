@@ -171,7 +171,7 @@ fn plan_update(
     event_id:    desired.event_id.clone(),
     task_gid:    existing.asana_task.gid.clone(),
     state:       desired.clone(),
-    html_notes:  asana::replace_state(
+    html_notes:  asana::update_notes(
       &existing.asana_task.html_notes,
       &StoredState::complete(desired.clone()),
     ),
@@ -317,7 +317,7 @@ mod tests {
     assert_eq!(update.remove_tags, vec![]);
     assert_eq!(
       update.html_notes,
-      asana::replace_state(
+      asana::update_notes(
         &existing.asana_task.html_notes,
         &StoredState::complete(desired.clone())
       )
