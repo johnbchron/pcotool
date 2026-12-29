@@ -16,6 +16,8 @@ use super::PCO_CONCURRENCY;
 use crate::{DateTimeUtc, secrets::Secrets};
 
 const URL_PREFIX: &str = "https://api.planningcenteronline.com/calendar/v2";
+/// The largest page size PCO allows.
+const PAGE_SIZE: usize = 100;
 /// How many times to try a request before giving up.
 const MAX_ATTEMPTS: u32 = 6;
 
@@ -140,6 +142,27 @@ impl PcoClient {
       })
   }
 
+  /// Fetches every page of a list endpoint, following `links.next`.
+  async fn fetch_all(&self, path: &str) -> Result<Vec<PcoObject>> {
+    let mut results = Vec::new();
+    let mut next = Some(format!("{URL_PREFIX}{path}?per_page={PAGE_SIZE}"));
+    while let Some(url) = next {
+      match self.fetch(&url).await? {
+        PcoResponse::Multiple { data, links, .. } => {
+          results.extend(data);
+          next = links.get("next").cloned();
+        }
+        PcoResponse::Single { .. } => {
+          return Err(eyre!("unexpected single-item response"));
+        }
+        PcoResponse::Error { errors } => {
+          return Err(error_from_pco_errors(errors));
+        }
+      }
+    }
+    Ok(results)
+  }
+
   #[instrument(skip(self))]
   pub async fn fetch_event(&self, id: String) -> Result<PcoObject> {
     let url = format!("{URL_PREFIX}/events/{id}");
@@ -151,8 +174,9 @@ impl PcoClient {
     &self,
     event_id: String,
   ) -> Result<Vec<PcoObject>> {
-    let url = format!("{URL_PREFIX}/events/{event_id}/event_resource_requests");
-    self.fetch(&url).await.and_then(|r| r.into_data_vec())
+    self
+      .fetch_all(&format!("/events/{event_id}/event_resource_requests"))
+      .await
   }
 
   #[instrument(skip(self))]
