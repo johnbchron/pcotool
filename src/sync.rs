@@ -18,6 +18,7 @@ use crate::{
   asana::{
     self, AsanaClient, AsanaLinkedTask, AsanaTag, MetaTags, StoredState, TagSet,
   },
+  model::ResourceAnswers,
   pco::{self, EventSnapshot, client::PcoClient},
   plan::{self, NewTask, TaskPlan, TaskUpdate},
   rules,
@@ -209,6 +210,7 @@ fn log_dry_run(plan: &TaskPlan) {
       name = new.name,
       due_on = %new.due_on,
       tags = ?tag_names(&new.tags),
+      answers = ?answer_counts(new.state.answers.as_deref().unwrap_or_default()),
       subtasks = new.subtasks.len(),
       "dry run: would create task",
     ),
@@ -219,9 +221,25 @@ fn log_dry_run(plan: &TaskPlan) {
       due_on = ?update.due_on.map(|d| d.to_string()),
       add_tags = ?tag_names(&update.add_tags),
       remove_tags = ?tag_names(&update.remove_tags),
+      answers = ?update.answers.as_deref().map(answer_counts),
       subtasks = update.subtasks.len(),
       "dry run: would update task",
     ),
+  }
+
+  let answers = match plan {
+    TaskPlan::Create(new) => new.state.answers.as_deref(),
+    TaskPlan::Update(update) => update.answers.as_deref(),
+  };
+  for resource in answers.unwrap_or_default() {
+    for answer in &resource.answers {
+      tracing::debug!(
+        resource = resource.resource,
+        question = answer.question,
+        answer = answer.answer,
+        "dry run: answer",
+      );
+    }
   }
 }
 
@@ -323,6 +341,14 @@ async fn create_missing_subtasks(
       .wrap_err("failed to create subtask")?;
   }
   Ok(())
+}
+
+/// Each resource with how many answers it has, for logging.
+fn answer_counts(answers: &[ResourceAnswers]) -> Vec<String> {
+  answers
+    .iter()
+    .map(|r| format!("{} ({})", r.resource, r.answers.len()))
+    .collect()
 }
 
 fn tag_names(tags: &[AsanaTag]) -> Vec<&str> {

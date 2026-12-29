@@ -154,6 +154,8 @@ mod tests {
         gid:  "1".to_string(),
         name: "MA".to_string(),
       }]),
+      // as in notes written before answers were synced
+      answers:       None,
     })
   }
 

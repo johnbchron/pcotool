@@ -7,7 +7,12 @@ use chrono::{NaiveDate, TimeDelta};
 use chrono_tz::Tz;
 use phf::{phf_map, phf_set};
 
-use crate::{DateTimeUtc, asana::TagSet, model::CanonTask, pco::EventSnapshot};
+use crate::{
+  DateTimeUtc,
+  asana::TagSet,
+  model::{CanonTask, QuestionAnswer, ResourceAnswers},
+  pco::{EventSnapshot, RequestedResource},
+};
 
 /// How far ahead to look for events.
 pub const LOOKAHEAD: TimeDelta = TimeDelta::weeks(8);
@@ -127,7 +132,44 @@ pub fn canon_task(
     name,
     due_date,
     resource_tags,
+    answers: Some(answers(&event.resources, wants_answers)),
   }
+}
+
+/// The answers to copy into a task, for the resources `wanted` selects.
+///
+/// Section headers and blank answers are left out, and so are resources
+/// with no answers left.
+fn answers(
+  resources: &[RequestedResource],
+  wanted: impl Fn(&str) -> bool,
+) -> Vec<ResourceAnswers> {
+  let mut answers: Vec<ResourceAnswers> = resources
+    .iter()
+    .filter(|resource| wanted(&resource.name))
+    .map(|resource| ResourceAnswers {
+      resource: resource.name.clone(),
+      answers:  resource
+        .answers
+        .iter()
+        .filter(|a| a.kind != "section_header")
+        .filter_map(|a| {
+          let answer = a.answer.as_deref()?.trim();
+          (!answer.is_empty()).then(|| QuestionAnswer {
+            question: a.question.trim().to_string(),
+            answer:   answer.to_string(),
+          })
+        })
+        .collect(),
+    })
+    .filter(|resource| !resource.answers.is_empty())
+    .collect();
+
+  // PCO doesn't return an event's requests in a fixed order, and a resource
+  // requested twice with the same answers only needs showing once
+  answers.sort();
+  answers.dedup();
+  answers
 }
 
 /// The Asana due date for a due time: its date in [`TIMEZONE`].
@@ -138,7 +180,7 @@ pub fn due_on(due_date: DateTimeUtc) -> NaiveDate {
 #[cfg(test)]
 mod tests {
   use super::*;
-  use crate::{asana::AsanaTag, pco::RequestedResource};
+  use crate::{asana::AsanaTag, pco::snapshot::Answer};
 
   fn tag(gid: &str, name: &str) -> AsanaTag {
     AsanaTag {
@@ -194,6 +236,7 @@ mod tests {
       // the earliest instance
       due_date:      time("2026-07-05T14:00:00Z"),
       resource_tags: HashSet::from([tag("1", "MA"), tag("2", "Portable")]),
+      answers:       Some(Vec::new()),
     });
   }
 
@@ -215,6 +258,77 @@ mod tests {
 
     assert_eq!(task.name, "Nameless Asana Event: 42");
     assert_eq!(task.due_date, now);
+  }
+
+  fn requested(
+    name: &str,
+    answers: &[(&str, &str, Option<&str>)],
+  ) -> RequestedResource {
+    RequestedResource {
+      name:    name.to_string(),
+      answers: answers
+        .iter()
+        .map(|(question, kind, answer)| Answer {
+          question: question.to_string(),
+          kind:     kind.to_string(),
+          answer:   answer.map(str::to_string),
+        })
+        .collect(),
+    }
+  }
+
+  fn answered(resource: &str, answers: &[(&str, &str)]) -> ResourceAnswers {
+    ResourceAnswers {
+      resource: resource.to_string(),
+      answers:  answers
+        .iter()
+        .map(|(question, answer)| QuestionAnswer {
+          question: question.to_string(),
+          answer:   answer.to_string(),
+        })
+        .collect(),
+    }
+  }
+
+  #[test]
+  fn copies_answers_for_wanted_resources() {
+    let resources = [
+      requested("Room 500", &[("Attendance?", "text", Some("40"))]),
+      requested("Main Auditorium", &[
+        ("Using AV?", "yesno", Some("Yes")),
+        ("Sheriff", "section_header", None),
+        ("Setup", "paragraph", Some("  ")),
+        ("Notes", "text", None),
+        (" Attendance? ", "text", Some(" 200\n")),
+      ]),
+      requested("Projector - Large", &[("Operator?", "text", Some("Sam"))]),
+      // everything blank, so it's left out
+      requested("Room 400", &[("Setup", "text", Some(""))]),
+    ];
+
+    let answers = answers(&resources, |name| name != "Projector - Large");
+
+    assert_eq!(answers, vec![
+      answered("Main Auditorium", &[
+        ("Using AV?", "Yes"),
+        ("Attendance?", "200"),
+      ]),
+      answered("Room 500", &[("Attendance?", "40")]),
+    ]);
+  }
+
+  #[test]
+  fn sorts_and_dedupes_repeated_requests() {
+    let resources = [
+      requested("Room 500", &[("Attendance?", "text", Some("40"))]),
+      requested("Room 500", &[("Attendance?", "text", Some("10"))]),
+      requested("Room 500", &[("Attendance?", "text", Some("40"))]),
+    ];
+
+    assert_eq!(answers(&resources, |_| true), vec![
+      answered("Room 500", &[("Attendance?", "10")]),
+      answered("Room 500", &[("Attendance?", "40")]),
+    ]);
   }
 
   #[test]

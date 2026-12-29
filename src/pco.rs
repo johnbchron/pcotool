@@ -1,5 +1,5 @@
 pub mod client;
-mod snapshot;
+pub mod snapshot;
 
 use std::{collections::HashMap, sync::Arc};
 

@@ -9,7 +9,7 @@ use chrono::NaiveDate;
 
 use crate::{
   asana::{self, AsanaLinkedTask, AsanaTag, MetaTags, StoredState},
-  model::CanonTask,
+  model::{CanonTask, ResourceAnswers},
   rules,
 };
 
@@ -49,6 +49,8 @@ pub struct TaskUpdate {
   pub name:        Option<String>,
   /// The new due date, if it changed.
   pub due_on:      Option<NaiveDate>,
+  /// The new answers, if they changed. Only shown in the notes.
+  pub answers:     Option<Vec<ResourceAnswers>>,
   /// Tags to add, sorted by GID.
   pub add_tags:    Vec<AsanaTag>,
   /// Tags to remove, sorted by GID.
@@ -105,7 +107,23 @@ fn plan_update(
   // a task whose event no longer requests any tracked resources is still
   // updated, so the change gets flagged
   let stored = &existing.canon_task;
-  if stored == desired && !existing.subtasks_pending {
+
+  // states stored before answers were synced have none; filling them in
+  // updates the notes, but isn't a change to flag
+  let answers_changed =
+    stored.answers.is_some() && stored.answers != desired.answers;
+  let answers_filled_in = stored.answers.is_none()
+    && desired.answers.as_ref().is_some_and(|a| !a.is_empty());
+  let rest_unchanged = *desired
+    == CanonTask {
+      answers: desired.answers.clone(),
+      ..stored.clone()
+    };
+  if rest_unchanged
+    && !answers_changed
+    && !answers_filled_in
+    && !existing.subtasks_pending
+  {
     return None;
   }
 
@@ -135,7 +153,10 @@ fn plan_update(
         != desired_tags.difference(&meta_tags).collect::<HashSet<_>>();
 
     // the "Updated" flags stay until someone removes them by hand
-    if resources_changed || current_tags.contains(&meta.updated_resources) {
+    if resources_changed
+      || answers_changed
+      || current_tags.contains(&meta.updated_resources)
+    {
       desired_tags.insert(meta.updated_resources.clone());
     }
     if name_changed || current_tags.contains(&meta.updated_name) {
@@ -156,6 +177,8 @@ fn plan_update(
     ),
     name:        name_changed.then(|| desired.name.clone()),
     due_on:      due_date_changed.then(|| rules::due_on(desired.due_date)),
+    answers:     (answers_changed || answers_filled_in)
+      .then(|| desired.answers.clone().unwrap_or_default()),
     add_tags:    sorted(desired_tags.difference(&current_tags).cloned()),
     remove_tags: sorted(current_tags.difference(&desired_tags).cloned()),
     subtasks:    if existing.subtasks_pending {
@@ -179,7 +202,7 @@ fn sorted(tags: impl IntoIterator<Item = AsanaTag>) -> Vec<AsanaTag> {
 #[cfg(test)]
 mod tests {
   use super::*;
-  use crate::{DateTimeUtc, asana::AsanaTask};
+  use crate::{DateTimeUtc, asana::AsanaTask, model::QuestionAnswer};
 
   fn tag(gid: &str, name: &str) -> AsanaTag {
     AsanaTag {
@@ -213,6 +236,7 @@ mod tests {
       name:          name.to_string(),
       due_date:      time(due_date),
       resource_tags: resource_tags.iter().cloned().collect(),
+      answers:       Some(Vec::new()),
     }
   }
 
@@ -447,5 +471,83 @@ mod tests {
     let update = update(plan(&desired, Some(&existing), &meta()));
 
     assert_eq!(update.subtasks, Vec::<String>::new());
+  }
+
+  fn with_answers(mut task: CanonTask, answer: Option<&str>) -> CanonTask {
+    task.answers = Some(
+      answer
+        .map(|answer| ResourceAnswers {
+          resource: "Main Auditorium".to_string(),
+          answers:  vec![QuestionAnswer {
+            question: "Attendance?".to_string(),
+            answer:   answer.to_string(),
+          }],
+        })
+        .into_iter()
+        .collect(),
+    );
+    task
+  }
+
+  #[test]
+  fn changed_answers_flag_resources() {
+    let stored = with_answers(canon("Service", DUE, &[ma()]), Some("40"));
+    let desired = with_answers(canon("Service", DUE, &[ma()]), Some("200"));
+    let existing = existing(&stored, &[ma()]);
+
+    let update = update(plan(&desired, Some(&existing), &meta()));
+
+    assert_eq!(update.answers, desired.answers);
+    assert_eq!(update.add_tags, vec![meta().updated_resources]);
+    assert_eq!(update.name, None);
+    assert_eq!(update.due_on, None);
+  }
+
+  #[test]
+  fn removed_answers_flag_resources() {
+    let stored = with_answers(canon("Service", DUE, &[ma()]), Some("40"));
+    let desired = with_answers(canon("Service", DUE, &[ma()]), None);
+    let existing = existing(&stored, &[ma()]);
+
+    let update = update(plan(&desired, Some(&existing), &meta()));
+
+    assert_eq!(update.answers, Some(Vec::new()));
+    assert_eq!(update.add_tags, vec![meta().updated_resources]);
+  }
+
+  #[test]
+  fn fills_in_answers_of_older_tasks_without_flagging() {
+    let mut stored = canon("Service", DUE, &[ma()]);
+    stored.answers = None;
+    let desired = with_answers(canon("Service", DUE, &[ma()]), Some("40"));
+    let existing = existing(&stored, &[ma()]);
+
+    let update = update(plan(&desired, Some(&existing), &meta()));
+
+    assert_eq!(update.answers, desired.answers);
+    assert_eq!(update.add_tags, vec![]);
+    assert_eq!(update.remove_tags, vec![]);
+  }
+
+  #[test]
+  fn older_tasks_without_answers_are_unchanged() {
+    let mut stored = canon("Service", DUE, &[ma()]);
+    stored.answers = None;
+    let desired = canon("Service", DUE, &[ma()]);
+    let existing = existing(&stored, &[ma()]);
+
+    assert_eq!(plan(&desired, Some(&existing), &meta()), None);
+  }
+
+  #[test]
+  fn older_tasks_still_flag_other_changes() {
+    let mut stored = canon("Service", DUE, &[ma()]);
+    stored.answers = None;
+    let desired = with_answers(canon("Sunday", DUE, &[ma()]), Some("40"));
+    let existing = existing(&stored, &[ma()]);
+
+    let update = update(plan(&desired, Some(&existing), &meta()));
+
+    assert_eq!(update.add_tags, vec![meta().updated_name]);
   }
 }
