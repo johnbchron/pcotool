@@ -48,6 +48,7 @@ pub struct SweepSummary {
 /// Syncs PCO events into Asana tasks.
 pub struct Syncer {
   asana:   Arc<AsanaClient>,
+  pco:     Arc<PcoClient>,
   tags:    TagSet,
   meta:    MetaTags,
   /// Linked tasks by event ID, kept up to date as tasks change.
@@ -61,7 +62,11 @@ pub struct Syncer {
 
 impl Syncer {
   /// Loads the tags and the existing tasks from Asana.
-  pub async fn new(asana: Arc<AsanaClient>, dry_run: bool) -> Result<Self> {
+  pub async fn new(
+    asana: Arc<AsanaClient>,
+    pco: Arc<PcoClient>,
+    dry_run: bool,
+  ) -> Result<Self> {
     let tags = asana
       .get_all_tags()
       .await
@@ -93,6 +98,7 @@ impl Syncer {
 
     Ok(Self {
       asana,
+      pco,
       tags,
       meta,
       tasks: RwLock::new(by_event),
@@ -134,10 +140,10 @@ impl Syncer {
 
   /// Reconciles every event in the lookahead window. Failures are logged
   /// and counted, and don't stop the sweep.
-  pub async fn sweep(&self, pco: Arc<PcoClient>) -> Result<SweepSummary> {
+  pub async fn sweep(&self) -> Result<SweepSummary> {
     let now = chrono::Utc::now();
     let events = pco::find_relevant_events(
-      pco,
+      self.pco.clone(),
       now,
       now + rules::LOOKAHEAD,
       rules::wants_answers,

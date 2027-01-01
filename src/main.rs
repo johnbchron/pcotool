@@ -35,8 +35,8 @@ async fn main() -> Result<()> {
   let asana_client = Arc::new(AsanaClient::new(secrets.clone()));
   let pco_client = Arc::new(PcoClient::new(secrets));
 
-  let syncer = Syncer::new(asana_client, args.dry_run).await?;
-  let summary = syncer.sweep(pco_client).await?;
+  let syncer = Syncer::new(asana_client, pco_client, args.dry_run).await?;
+  let summary = syncer.sweep().await?;
 
   tracing::info!(
     created = summary.created,
