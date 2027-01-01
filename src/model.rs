@@ -14,19 +14,10 @@ pub struct CanonTask {
   pub name:          String,
   pub due_date:      DateTimeUtc,
   pub resource_tags: HashSet<AsanaTag>,
-  /// Answers to the questions of the event's resources, for the resources
-  /// the rules copy answers for.
-  ///
-  /// `None` only in states stored before answers were synced, so that
-  /// adding them to existing tasks isn't flagged as a change.
-  #[serde(default)]
-  pub answers:       Option<Vec<ResourceAnswers>>,
 }
 
-/// The answers given when requesting a resource.
-#[derive(
-  Debug, Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord,
-)]
+/// The answers given when requesting a resource, as copied into a new task.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ResourceAnswers {
   /// The resource's name.
   pub resource: String,
@@ -35,9 +26,7 @@ pub struct ResourceAnswers {
 }
 
 /// A question and its answer.
-#[derive(
-  Debug, Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord,
-)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct QuestionAnswer {
   pub question: String,
   pub answer:   String,

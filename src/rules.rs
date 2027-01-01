@@ -11,7 +11,7 @@ use crate::{
   DateTimeUtc,
   asana::TagSet,
   model::{CanonTask, QuestionAnswer, ResourceAnswers},
-  pco::{EventSnapshot, RequestedResource},
+  pco::{AnsweredRequest, EventSnapshot, RequestedResource},
 };
 
 /// How far ahead to look for events.
@@ -60,7 +60,8 @@ pub static TRACKED_RESOURCES: phf::Map<&'static str, &'static str> = phf_map! {
   "Video Camera" => "Portable",
 };
 
-/// Resources whose question answers are copied into the task. Each one
+/// Resources whose question answers are copied into a task's description
+/// when it's created. Later changes to the answers aren't copied. Each one
 /// costs an extra PCO request per resource request.
 pub static ANSWERED_RESOURCES: phf::Set<&'static str> = phf_set! {
   "ADS Room",
@@ -78,9 +79,15 @@ pub static ANSWERED_RESOURCES: phf::Set<&'static str> = phf_set! {
   "Sound System - Medium",
 };
 
-/// Whether to copy the answers to a resource's questions into tasks.
-pub fn wants_answers(resource_name: &str) -> bool {
-  ANSWERED_RESOURCES.contains(resource_name)
+/// The resource requests whose answers to copy into a new task for an
+/// event.
+pub fn requests_to_answer(
+  resources: &[RequestedResource],
+) -> Vec<&RequestedResource> {
+  resources
+    .iter()
+    .filter(|resource| ANSWERED_RESOURCES.contains(resource.name.as_str()))
+    .collect()
 }
 
 /// The subtasks added to every new task, in order.
@@ -146,24 +153,19 @@ pub fn canon_task(
     name,
     due_date,
     resource_tags,
-    answers: Some(answers(&event.resources, wants_answers)),
   }
 }
 
-/// The answers to copy into a task, for the resources `wanted` selects.
+/// The answers to copy into a new task.
 ///
 /// Section headers and blank answers are left out, and so are resources
 /// with no answers left.
-fn answers(
-  resources: &[RequestedResource],
-  wanted: impl Fn(&str) -> bool,
-) -> Vec<ResourceAnswers> {
-  let mut answers: Vec<ResourceAnswers> = resources
+pub fn answers(requests: &[AnsweredRequest]) -> Vec<ResourceAnswers> {
+  let mut answers: Vec<ResourceAnswers> = requests
     .iter()
-    .filter(|resource| wanted(&resource.name))
-    .map(|resource| ResourceAnswers {
-      resource: resource.name.clone(),
-      answers:  resource
+    .map(|request| ResourceAnswers {
+      resource: request.resource.clone(),
+      answers:  request
         .answers
         .iter()
         .filter(|a| a.kind != "section_header")
@@ -217,8 +219,8 @@ mod tests {
       resources:       resources
         .iter()
         .map(|name| RequestedResource {
-          name:    name.to_string(),
-          answers: Vec::new(),
+          request_id: format!("request for {name}"),
+          name:       name.to_string(),
         })
         .collect(),
     }
@@ -250,7 +252,6 @@ mod tests {
       // the earliest instance
       due_date:      time("2026-07-05T14:00:00Z"),
       resource_tags: HashSet::from([tag("1", "MA"), tag("2", "Portable")]),
-      answers:       Some(Vec::new()),
     });
   }
 
@@ -277,10 +278,10 @@ mod tests {
   fn requested(
     name: &str,
     answers: &[(&str, &str, Option<&str>)],
-  ) -> RequestedResource {
-    RequestedResource {
-      name:    name.to_string(),
-      answers: answers
+  ) -> AnsweredRequest {
+    AnsweredRequest {
+      resource: name.to_string(),
+      answers:  answers
         .iter()
         .map(|(question, kind, answer)| Answer {
           question: question.to_string(),
@@ -305,7 +306,23 @@ mod tests {
   }
 
   #[test]
-  fn copies_answers_for_wanted_resources() {
+  fn answers_only_configured_resources() {
+    let event = event(Some("x"), &[], &[
+      "Main Auditorium",
+      "Projector - Large",
+      "Room 500",
+    ]);
+
+    let names: Vec<&str> = requests_to_answer(&event.resources)
+      .iter()
+      .map(|r| r.name.as_str())
+      .collect();
+
+    assert_eq!(names, ["Main Auditorium", "Room 500"]);
+  }
+
+  #[test]
+  fn copies_answers_that_were_given() {
     let resources = [
       requested("Room 500", &[("Attendance?", "text", Some("40"))]),
       requested("Main Auditorium", &[
@@ -315,12 +332,11 @@ mod tests {
         ("Notes", "text", None),
         (" Attendance? ", "text", Some(" 200\n")),
       ]),
-      requested("Projector - Large", &[("Operator?", "text", Some("Sam"))]),
       // everything blank, so it's left out
       requested("Room 400", &[("Setup", "text", Some(""))]),
     ];
 
-    let answers = answers(&resources, |name| name != "Projector - Large");
+    let answers = answers(&resources);
 
     assert_eq!(answers, vec![
       answered("Main Auditorium", &[
@@ -339,7 +355,7 @@ mod tests {
       requested("Room 500", &[("Attendance?", "text", Some("40"))]),
     ];
 
-    assert_eq!(answers(&resources, |_| true), vec![
+    assert_eq!(answers(&resources), vec![
       answered("Room 500", &[("Attendance?", "10")]),
       answered("Room 500", &[("Attendance?", "40")]),
     ]);

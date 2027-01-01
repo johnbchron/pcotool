@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 pub use self::{
   client::AsanaClient,
-  state::{StateError, StoredState, render_notes, update_notes},
+  state::{StateError, StoredState, render_notes, replace_state},
   tags::{MetaTags, TagSet},
 };
 use crate::model::CanonTask;

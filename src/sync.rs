@@ -116,12 +116,23 @@ impl Syncer {
   ) -> Result<Outcome> {
     let _guard = self.locks.lock(&event.id).await;
 
+    let resources = event.resources.clone();
     let desired = rules::canon_task(event, &self.tags, now);
     let existing = self.tasks.read().await.get(&desired.event_id).cloned();
 
-    let Some(plan) = plan::plan(&desired, existing.as_ref(), &self.meta) else {
+    let Some(mut plan) = plan::plan(&desired, existing.as_ref(), &self.meta)
+    else {
       return Ok(Outcome::Unchanged);
     };
+    // answers are only recorded when a task is created, so they're only
+    // fetched then
+    if let TaskPlan::Create(new) = &mut plan {
+      let requests = rules::requests_to_answer(&resources);
+      let answered = pco::fetch_answers(&self.pco, &requests)
+        .await
+        .wrap_err("failed to fetch resource answers")?;
+      new.answers = rules::answers(&answered);
+    }
     let outcome = match plan {
       TaskPlan::Create(_) => Outcome::Created,
       TaskPlan::Update(_) => Outcome::Updated,
@@ -142,13 +153,9 @@ impl Syncer {
   /// and counted, and don't stop the sweep.
   pub async fn sweep(&self) -> Result<SweepSummary> {
     let now = chrono::Utc::now();
-    let events = pco::find_relevant_events(
-      self.pco.clone(),
-      now,
-      now + rules::LOOKAHEAD,
-      rules::wants_answers,
-    )
-    .await?;
+    let events =
+      pco::find_relevant_events(self.pco.clone(), now, now + rules::LOOKAHEAD)
+        .await?;
     tracing::info!(events = events.len(), "fetched events");
 
     let outcomes: Vec<Result<Outcome>> = futures::stream::iter(events)
@@ -216,7 +223,7 @@ fn log_dry_run(plan: &TaskPlan) {
       name = new.name,
       due_on = %new.due_on,
       tags = ?tag_names(&new.tags),
-      answers = ?answer_counts(new.state.answers.as_deref().unwrap_or_default()),
+      answers = ?answer_counts(&new.answers),
       subtasks = new.subtasks.len(),
       "dry run: would create task",
     ),
@@ -227,17 +234,15 @@ fn log_dry_run(plan: &TaskPlan) {
       due_on = ?update.due_on.map(|d| d.to_string()),
       add_tags = ?tag_names(&update.add_tags),
       remove_tags = ?tag_names(&update.remove_tags),
-      answers = ?update.answers.as_deref().map(answer_counts),
       subtasks = update.subtasks.len(),
       "dry run: would update task",
     ),
   }
 
-  let answers = match plan {
-    TaskPlan::Create(new) => new.state.answers.as_deref(),
-    TaskPlan::Update(update) => update.answers.as_deref(),
+  let TaskPlan::Create(new) = plan else {
+    return;
   };
-  for resource in answers.unwrap_or_default() {
+  for resource in &new.answers {
     for answer in &resource.answers {
       tracing::debug!(
         resource = resource.resource,
@@ -253,14 +258,14 @@ fn log_dry_run(plan: &TaskPlan) {
 async fn create(asana: &AsanaClient, new: NewTask) -> Result<AsanaLinkedTask> {
   let tag_gids: Vec<&str> = new.tags.iter().map(|t| t.gid.as_str()).collect();
   let task = asana
-    .create_task(&new.name, &new.html_notes, new.due_on, &tag_gids)
+    .create_task(&new.name, &new.html_notes(), new.due_on, &tag_gids)
     .await?;
 
   create_missing_subtasks(asana, &task.gid, &new.subtasks, &[]).await?;
 
   // only now is the task complete; until this succeeds, later runs will
   // finish its subtasks
-  let html_notes = asana::update_notes(
+  let html_notes = asana::replace_state(
     &task.html_notes,
     &StoredState::complete(new.state.clone()),
   );

@@ -20,11 +20,20 @@ pub struct EventSnapshot {
 /// A resource requested for an event.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RequestedResource {
+  /// The ID of the resource request.
+  pub request_id: String,
   /// The resource's name.
-  pub name:    String,
+  pub name:       String,
+}
+
+/// The answers given when requesting a resource.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AnsweredRequest {
+  /// The resource's name.
+  pub resource: String,
   /// The answers to the resource's questions, in the order the questions
-  /// are asked. Only fetched for some resources; empty for the rest.
-  pub answers: Vec<Answer>,
+  /// are asked.
+  pub answers:  Vec<Answer>,
 }
 
 /// An answer to one of a resource's questions.
@@ -63,11 +72,11 @@ impl EventSnapshot {
 }
 
 impl RequestedResource {
-  /// Builds a requested resource from a resource and the answers to its
-  /// request. Returns `None` if the resource has no name.
+  /// Builds a requested resource from a resource request and its resource.
+  /// Returns `None` if the resource has no name.
   pub fn from_objects(
+    request: &PcoObject,
     resource: &PcoObject,
-    answers: &[PcoObject],
   ) -> Option<Self> {
     let Some(name) = resource.get_attribute("name") else {
       tracing::warn!(
@@ -77,14 +86,28 @@ impl RequestedResource {
       return None;
     };
 
+    Some(Self {
+      request_id: request.id.clone(),
+      name,
+    })
+  }
+}
+
+impl AnsweredRequest {
+  /// Builds the answers to a resource request from its `EventResourceAnswer`
+  /// objects.
+  pub fn from_objects(
+    resource: &RequestedResource,
+    answers: &[PcoObject],
+  ) -> Self {
     let mut answers: Vec<(i64, Answer)> =
       answers.iter().filter_map(Answer::from_object).collect();
     answers.sort_by_key(|(position, _)| *position);
 
-    Some(Self {
-      name,
-      answers: answers.into_iter().map(|(_, answer)| answer).collect(),
-    })
+    Self {
+      resource: resource.name.clone(),
+      answers:  answers.into_iter().map(|(_, answer)| answer).collect(),
+    }
   }
 }
 
@@ -169,12 +192,34 @@ mod tests {
   }
 
   #[test]
-  fn parses_resource_and_answers_in_question_order() {
+  fn parses_requested_resource() {
+    let request = object(serde_json::json!({
+      "type": "EventResourceRequest",
+      "id": "5",
+    }));
     let resource = object(serde_json::json!({
       "type": "Resource",
       "id": "7",
       "attributes": { "name": "Main Auditorium" },
     }));
+    let unnamed = object(serde_json::json!({ "type": "Resource", "id": "8" }));
+
+    assert_eq!(
+      RequestedResource::from_objects(&request, &resource),
+      Some(RequestedResource {
+        request_id: "5".to_string(),
+        name:       "Main Auditorium".to_string(),
+      })
+    );
+    assert_eq!(RequestedResource::from_objects(&request, &unnamed), None);
+  }
+
+  #[test]
+  fn parses_resource_and_answers_in_question_order() {
+    let resource = RequestedResource {
+      request_id: "5".to_string(),
+      name:       "Main Auditorium".to_string(),
+    };
     let answer = |id: &str, position: i64, kind: &str, answer| {
       object(serde_json::json!({
         "type": "EventResourceAnswer",
@@ -196,42 +241,32 @@ mod tests {
       answer("d", 65536, "section_header", serde_json::Value::Null),
     ];
 
-    let resource = RequestedResource::from_objects(&resource, &answers);
+    let answered = AnsweredRequest::from_objects(&resource, &answers);
 
-    assert_eq!(
-      resource,
-      Some(RequestedResource {
-        name:    "Main Auditorium".to_string(),
-        answers: vec![
-          Answer {
-            question: "Question a".to_string(),
-            kind:     "text".to_string(),
-            answer:   Some("30 minutes".to_string()),
-          },
-          Answer {
-            question: "Question b".to_string(),
-            kind:     "yesno".to_string(),
-            answer:   Some("Yes".to_string()),
-          },
-          Answer {
-            question: "Question c".to_string(),
-            kind:     "dropdown".to_string(),
-            answer:   Some("8 ft, 10 ft".to_string()),
-          },
-          Answer {
-            question: "Question d".to_string(),
-            kind:     "section_header".to_string(),
-            answer:   None,
-          },
-        ],
-      })
-    );
-  }
-
-  #[test]
-  fn skips_resources_without_names() {
-    let resource = object(serde_json::json!({ "type": "Resource", "id": "8" }));
-
-    assert_eq!(RequestedResource::from_objects(&resource, &[]), None);
+    assert_eq!(answered, AnsweredRequest {
+      resource: "Main Auditorium".to_string(),
+      answers:  vec![
+        Answer {
+          question: "Question a".to_string(),
+          kind:     "text".to_string(),
+          answer:   Some("30 minutes".to_string()),
+        },
+        Answer {
+          question: "Question b".to_string(),
+          kind:     "yesno".to_string(),
+          answer:   Some("Yes".to_string()),
+        },
+        Answer {
+          question: "Question c".to_string(),
+          kind:     "dropdown".to_string(),
+          answer:   Some("8 ft, 10 ft".to_string()),
+        },
+        Answer {
+          question: "Question d".to_string(),
+          kind:     "section_header".to_string(),
+          answer:   None,
+        },
+      ],
+    });
   }
 }

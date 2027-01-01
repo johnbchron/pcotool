@@ -7,21 +7,17 @@ use color_eyre::eyre::{Report, Result};
 use futures::{StreamExt, TryStreamExt};
 
 use self::client::{PcoClient, PcoObject};
-pub use self::snapshot::{EventSnapshot, RequestedResource};
+pub use self::snapshot::{AnsweredRequest, EventSnapshot, RequestedResource};
 use crate::DateTimeUtc;
 
 pub const PCO_CONCURRENCY: usize = 5;
 
 /// Fetches the events with instances between `start_date` and `end_date`.
-///
-/// Answers to resource questions are only fetched for resources where
-/// `wants_answers` returns true, since each takes another request.
-#[tracing::instrument(skip(client, wants_answers))]
+#[tracing::instrument(skip(client))]
 pub async fn find_relevant_events(
   client: Arc<PcoClient>,
   start_date: DateTimeUtc,
   end_date: DateTimeUtc,
-  wants_answers: fn(&str) -> bool,
 ) -> Result<Vec<EventSnapshot>> {
   let event_instances = client
     .fetch_all_event_instances_in_range(start_date, end_date)
@@ -41,8 +37,7 @@ pub async fn find_relevant_events(
       let client = client.clone();
       async move {
         let event = client.fetch_event(id).await?;
-        let resources =
-          fetch_requested_resources(&client, &event.id, wants_answers).await?;
+        let resources = fetch_requested_resources(&client, &event.id).await?;
         Ok(EventSnapshot::from_objects(&event, &instances, resources))
       }
     })
@@ -51,12 +46,10 @@ pub async fn find_relevant_events(
     .await
 }
 
-/// Fetches the resources requested for an event, with the answers to their
-/// questions where `wants_answers` asks for them.
+/// Fetches the resources requested for an event.
 async fn fetch_requested_resources(
   client: &PcoClient,
   event_id: &str,
-  wants_answers: fn(&str) -> bool,
 ) -> Result<Vec<RequestedResource>> {
   let resource_requests = client
     .fetch_resource_requests_for_event(event_id.to_string())
@@ -75,21 +68,28 @@ async fn fetch_requested_resources(
     })
     .map(|(request, resource_id)| async move {
       let resource = client.fetch_resource(resource_id).await?;
-      let wanted = resource
-        .get_attribute("name")
-        .is_some_and(|name| wants_answers(&name));
-      let answers = if wanted {
-        client
-          .fetch_answers_for_resource_request(&request.id)
-          .await?
-      } else {
-        Vec::new()
-      };
-      Ok::<_, Report>(RequestedResource::from_objects(&resource, &answers))
+      Ok::<_, Report>(RequestedResource::from_objects(&request, &resource))
     })
     .buffer_unordered(PCO_CONCURRENCY)
     .try_collect::<Vec<_>>()
     .await?;
 
   Ok(resources.into_iter().flatten().collect())
+}
+
+/// Fetches the answers to the questions of each resource request.
+pub async fn fetch_answers(
+  client: &PcoClient,
+  requests: &[&RequestedResource],
+) -> Result<Vec<AnsweredRequest>> {
+  futures::stream::iter(requests)
+    .map(|request| async move {
+      let answers = client
+        .fetch_answers_for_resource_request(&request.request_id)
+        .await?;
+      Ok::<_, Report>(AnsweredRequest::from_objects(request, &answers))
+    })
+    .buffered(PCO_CONCURRENCY)
+    .try_collect()
+    .await
 }
